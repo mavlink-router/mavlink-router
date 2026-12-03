@@ -156,6 +156,96 @@ static bool validate_ip(const std::string &ip)
     return validate_ipv4(ip) || validate_ipv6(ip);
 }
 
+static bool validate_hostname(const std::string &hostname)
+{
+    if (hostname.empty() || hostname.size() > 253) {
+        return false;
+    }
+
+    size_t label_len = 0;
+
+    for (size_t i = 0; i < hostname.size(); i++) {
+        char c = hostname[i];
+
+        if (c == '.') {
+            /* dot terminates a label: must not be empty or start/end with hyphen */
+            if (label_len == 0) {
+                return false; /* empty label (leading dot or double dot) */
+            }
+            if (hostname[i - 1] == '-') {
+                return false; /* label ends with hyphen */
+            }
+            label_len = 0;
+        } else {
+            if (label_len == 0 && c == '-') {
+                return false; /* label starts with hyphen */
+            }
+            if (!isalnum((unsigned char)c) && c != '-') {
+                return false; /* invalid character */
+            }
+            label_len++;
+            if (label_len > 63) {
+                return false; /* label too long */
+            }
+        }
+    }
+
+    /* trailing dot is allowed (fully-qualified); otherwise last label must be non-empty */
+    if (label_len == 0 && hostname.back() != '.') {
+        return false;
+    }
+    /* last label must not end with a hyphen */
+    if (hostname.back() == '-') {
+        return false;
+    }
+
+    return true;
+}
+
+static bool validate_address(const std::string &addr)
+{
+    return validate_ip(addr) || validate_hostname(addr);
+}
+
+/* Resolve an IP address or hostname into the list of numeric addresses to try,
+ * in the order returned by getaddrinfo(), which already sorts them according
+ * to RFC 6724 and the host configuration. IPv6 addresses are put in brackets. */
+static std::vector<std::string> resolve_address(const std::string &address)
+{
+    if (validate_ip(address)) {
+        return {address};
+    }
+
+    struct addrinfo hints;
+    struct addrinfo *result = nullptr;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_DGRAM;
+    hints.ai_flags = AI_ADDRCONFIG;
+
+    int rc = getaddrinfo(address.c_str(), nullptr, &hints, &result);
+    if (rc != 0) {
+        log_error("Could not resolve hostname '%s': %s", address.c_str(), gai_strerror(rc));
+        return {};
+    }
+
+    std::vector<std::string> addrs;
+    char buf[INET6_ADDRSTRLEN];
+
+    for (struct addrinfo *rp = result; rp != nullptr; rp = rp->ai_next) {
+        if (rp->ai_family == AF_INET) {
+            inet_ntop(AF_INET, &((struct sockaddr_in *)rp->ai_addr)->sin_addr, buf, sizeof(buf));
+            addrs.emplace_back(buf);
+        } else if (rp->ai_family == AF_INET6) {
+            inet_ntop(AF_INET6, &((struct sockaddr_in6 *)rp->ai_addr)->sin6_addr, buf, sizeof(buf));
+            addrs.push_back(std::string("[") + buf + "]");
+        }
+    }
+
+    freeaddrinfo(result);
+    return addrs;
+}
+
 static unsigned int ipv6_get_scope_id(const char *ip)
 {
     struct ifaddrs *addrs;
@@ -1082,7 +1172,14 @@ bool UdpEndpoint::setup(UdpEndpointConfig conf)
         return false;
     }
 
-    if (!this->open(conf.address.c_str(), conf.port, conf.mode)) {
+    bool opened = false;
+    for (const auto &ip : resolve_address(conf.address)) {
+        if (this->open(ip.c_str(), conf.port, conf.mode)) {
+            opened = true;
+            break;
+        }
+    }
+    if (!opened) {
         log_error("Could not open %s:%ld", conf.address.c_str(), conf.port);
         return false;
     }
@@ -1415,8 +1512,8 @@ bool UdpEndpoint::validate_config(const UdpEndpointConfig &config)
         return false;
     }
 
-    if (!validate_ip(config.address)) {
-        log_error("UdpEndpoint %s: Invalid IP address %s",
+    if (!validate_address(config.address)) {
+        log_error("UdpEndpoint %s: Invalid IP address or hostname '%s'",
                   config.name.c_str(),
                   config.address.c_str());
         return false;
@@ -1499,7 +1596,7 @@ bool TcpEndpoint::setup(TcpEndpointConfig conf)
 
     this->_group_name = conf.group;
 
-    if (!this->open(conf.address, conf.port)) {
+    if (!this->reopen()) {
         log_warning("Could not open %s:%ld, re-trying every %d sec",
                     conf.address.c_str(),
                     conf.port,
@@ -1516,7 +1613,13 @@ bool TcpEndpoint::setup(TcpEndpointConfig conf)
 
 bool TcpEndpoint::reopen()
 {
-    return this->open(_ip, _port);
+    /* Resolve on every attempt so that changes to the DNS entry are picked up */
+    for (const auto &ip : resolve_address(_ip)) {
+        if (this->open(ip, _port)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 int TcpEndpoint::accept(int listener_fd)
@@ -1768,8 +1871,8 @@ bool TcpEndpoint::validate_config(const TcpEndpointConfig &config)
         return false;
     }
 
-    if (!validate_ip(config.address)) {
-        log_error("TcpEndpoint %s: Invalid IP address %s",
+    if (!validate_address(config.address)) {
+        log_error("TcpEndpoint %s: Invalid IP address or hostname '%s'",
                   config.name.c_str(),
                   config.address.c_str());
         return false;
