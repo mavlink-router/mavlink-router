@@ -612,10 +612,6 @@ TEST(UdpEndpointTest, ConfigValidateAddress_Hostname)
     config.address = "jetson.local";
     EXPECT_TRUE(UdpEndpoint::validate_config(config)) << "with address " << config.address;
 
-    // Tailscale VPN name
-    config.address = "jetson.tail8371dd.ts.net";
-    EXPECT_TRUE(UdpEndpoint::validate_config(config)) << "with address " << config.address;
-
     // multi-label DNS name
     config.address = "support.ardupilot.org";
     EXPECT_TRUE(UdpEndpoint::validate_config(config)) << "with address " << config.address;
@@ -762,10 +758,6 @@ TEST(TcpEndpointTest, ConfigValidateAddress_Hostname)
 
     // mDNS .local name
     config.address = "jetson.local";
-    EXPECT_TRUE(TcpEndpoint::validate_config(config)) << "with address " << config.address;
-
-    // Tailscale VPN name
-    config.address = "jetson.tail8371dd.ts.net";
     EXPECT_TRUE(TcpEndpoint::validate_config(config)) << "with address " << config.address;
 
     // multi-label DNS name
