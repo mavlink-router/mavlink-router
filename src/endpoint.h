@@ -20,8 +20,14 @@
 #include <common/conf_file.h>
 #include <common/mavlink.h>
 
+#include <cfloat>
+#include <chrono>
+#include <deque>
+#include <map>
 #include <memory>
+#include <set>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -54,10 +60,12 @@ struct UartEndpointConfig {
     std::vector<uint8_t> allow_src_sys_in;
     std::vector<uint8_t> block_src_sys_in;
     std::string group;
+    std::vector<std::pair<float, float>> message_throttling;
+    std::vector<uint32_t> throttle_cache;
 };
 
 struct UdpEndpointConfig {
-    enum class Mode { Undefined = 0, Server, Client };
+    enum class Mode { Undefined = 0, Server, Client, Receiver };
 
     std::string name;
     std::string address;
@@ -76,6 +84,11 @@ struct UdpEndpointConfig {
     std::vector<uint8_t> allow_src_sys_in;
     std::vector<uint8_t> block_src_sys_in;
     std::string group;
+    unsigned long coalesce_bytes;
+    unsigned long coalesce_ms;
+    std::vector<uint32_t> coalesce_nodelay;
+    std::vector<std::pair<float, float>> message_throttling;
+    std::vector<uint32_t> throttle_cache;
 };
 
 struct TcpEndpointConfig {
@@ -96,6 +109,11 @@ struct TcpEndpointConfig {
     std::vector<uint8_t> allow_src_sys_in;
     std::vector<uint8_t> block_src_sys_in;
     std::string group;
+    unsigned long coalesce_bytes;
+    unsigned long coalesce_ms;
+    std::vector<uint32_t> coalesce_nodelay;
+    std::vector<std::pair<float, float>> message_throttling;
+    std::vector<uint32_t> throttle_cache;
 };
 
 /*
@@ -135,6 +153,35 @@ struct _packed_ mavlink_router_mavlink1_header {
     uint8_t msgid;
 };
 
+class CachedMsg {
+public:
+    explicit CachedMsg(const struct buffer &buf)
+        : _data(buf.data, buf.data + buf.len)
+        , _curr(buf.curr)
+        , _payload_ofs(buf.curr.payload != nullptr ? (unsigned int)(buf.curr.payload - buf.data)
+                                                   : 0)
+    {
+    }
+
+    /** A view onto the owned bytes, valid as long as this CachedMsg is */
+    struct buffer as_buffer()
+    {
+        struct buffer buf = {};
+
+        buf.data = _data.data();
+        buf.len = _data.size();
+        buf.curr = _curr;
+        buf.curr.payload = _data.data() + _payload_ofs;
+
+        return buf;
+    }
+
+private:
+    std::vector<uint8_t> _data;
+    buffer::msg_info _curr;
+    unsigned int _payload_ofs;
+};
+
 class Endpoint : public Pollable {
 public:
     /*
@@ -152,6 +199,8 @@ public:
         Accepted = 1,
         Filtered,
         Rejected,
+        Throttled,
+        Cached,
     };
 
     Endpoint(std::string type, std::string name);
@@ -177,7 +226,37 @@ public:
         return has_sys_comp_id(sys_comp_id);
     }
 
-    AcceptState accept_msg(const struct buffer *pbuf) const;
+    AcceptState virtual accept_msg(const struct buffer *pbuf) const;
+
+    bool is_throttling_enabled(uint32_t msg_id) const;
+    bool is_throttling_enabled(const struct buffer *pbuf) const
+    {
+        return is_throttling_enabled(pbuf->curr.msg_id);
+    }
+
+    bool should_throttle_msg(uint32_t msg_id) const;
+    bool should_throttle_msg(const struct buffer *pbuf) const
+    {
+        return should_throttle_msg(pbuf->curr.msg_id);
+    }
+
+    void update_throttle_info(uint32_t msg_id);
+    void update_throttle_info(const struct buffer *pbuf)
+    {
+        update_throttle_info(pbuf->curr.msg_id);
+    }
+
+    void cache_msg(const struct buffer *pbuf);
+
+    std::chrono::steady_clock::time_point next_resend_deadline() const;
+
+    void resend_cached_msgs();
+
+    void count_dropped_msg() { _dropped_msgs++; }
+
+    bool has_cached_msgs() const { return !_msg_cache.empty(); }
+
+    bool has_cached_msg_id(uint32_t msg_id) const { return _msg_cache.count(msg_id) != 0; }
 
     void filter_add_allowed_out_msg_id(uint32_t msg_id)
     {
@@ -228,13 +307,26 @@ public:
         _blocked_incoming_src_systems.push_back(src_sys);
     }
 
+    void set_message_throttling(uint32_t msg_id, float rate)
+    {
+        if (rate > FLT_EPSILON) { // add the msg_id to the throttle map
+            _message_throttle_map[msg_id].rate = rate;
+        } else { // un-throttle by removing the entry from the map
+            _message_throttle_map.erase(msg_id);
+        }
+    }
+
+    void throttle_cache_add_msg_id(uint32_t msg_id);
+
     bool allowed_by_dedup(const buffer *pbuf) const;
     bool allowed_by_incoming_filters(const struct buffer *pbuf) const;
 
     void link_group_member(std::shared_ptr<Endpoint> other);
+    void unlink_group_member(const std::string &name);
 
     std::string get_type() const { return this->_type; }
     std::string get_group_name() const { return this->_group_name; };
+    std::string get_name() const { return this->_name; };
 
     struct buffer rx_buf;
     struct buffer tx_buf;
@@ -273,10 +365,22 @@ protected:
         } write;
     } _stat;
 
-    uint32_t _incomplete_msgs = 0;
+    uint32_t _dropped_msgs = 0;
+    uint32_t _msg_cache_dropped = 0;
     std::vector<uint16_t> _sys_comp_ids;
 
 private:
+    size_t cache_size() const
+    {
+        size_t total = 0;
+        for (const auto &queue : _msg_cache) {
+            total += queue.second.size();
+        }
+        return total;
+    }
+
+    int resend_queued_msgs(uint32_t msg_id, std::deque<CachedMsg> &queue);
+
     std::vector<uint32_t> _allowed_outgoing_msg_ids;
     std::vector<uint32_t> _blocked_outgoing_msg_ids;
     std::vector<uint8_t> _allowed_outgoing_src_comps;
@@ -289,6 +393,14 @@ private:
     std::vector<uint8_t> _blocked_incoming_src_comps;
     std::vector<uint8_t> _allowed_incoming_src_systems;
     std::vector<uint8_t> _blocked_incoming_src_systems;
+
+    typedef struct {
+        float rate = 0.f;
+        std::chrono::steady_clock::time_point next_timestamp = std::chrono::steady_clock::now();
+    } throttle_info;
+    std::unordered_map<uint32_t, throttle_info> _message_throttle_map;
+    std::map<uint32_t, std::deque<CachedMsg>> _msg_cache;
+    std::set<uint32_t> _throttle_cache_msg_ids{};
 };
 
 class UartEndpoint : public Endpoint {
@@ -297,7 +409,7 @@ public:
     ~UartEndpoint() override = default;
 
     int write_msg(const struct buffer *pbuf) override;
-    int flush_pending_msgs() override { return -ENOSYS; }
+    int flush_pending_msgs() override;
 
     bool setup(UartEndpointConfig config); ///< open UART device and apply config
 
@@ -328,7 +440,7 @@ public:
     ~UdpEndpoint() override;
 
     int write_msg(const struct buffer *pbuf) override;
-    int flush_pending_msgs() override { return -ENOSYS; }
+    int flush_pending_msgs() override;
 
     bool setup(UdpEndpointConfig config); ///< open socket and apply config
 
@@ -337,6 +449,10 @@ public:
     static int parse_udp_mode(const char *val, size_t val_len, void *storage, size_t storage_len);
     static bool validate_config(const UdpEndpointConfig &config);
 
+    Endpoint::AcceptState accept_msg(const struct buffer *pbuf) const override;
+
+    void add_no_coalesce_msg_id(uint32_t msg_id) { _coalesce_nodelay.insert(msg_id); }
+
 protected:
     bool open(const char *ip, unsigned long port,
               UdpEndpointConfig::Mode mode = UdpEndpointConfig::Mode::Client);
@@ -344,6 +460,7 @@ protected:
     int open_ipv6(const char *ip, unsigned long port, UdpEndpointConfig::Mode mode);
 
     ssize_t _read_msg(uint8_t *buf, size_t len) override;
+    bool _has_peer() const;
 
     union {
         struct sockaddr_in v4;
@@ -353,10 +470,21 @@ protected:
     Timeout *nomessage_timeout = nullptr;
     bool _nomessage_timeout_cb(void *data);
 
+    void _schedule_write();
+    bool _write_scheduled = false;
+
+    Timeout *_write_schedule_timer = nullptr;
+
+    unsigned int _coalesce_bytes = 0UL; // max coalescence size
+    unsigned long _coalesce_ms = 0UL;   // max time to hold data to try to coalesce packets together
+
+    UdpEndpointConfig::Mode _mode = UdpEndpointConfig::Mode::Undefined;
+
 private:
     bool is_ipv6;
     struct sockaddr_in sockaddr;
     struct sockaddr_in6 sockaddr6;
+    std::set<uint32_t> _coalesce_nodelay{}; // immediately send if a mavlink msg_id is in this set
 };
 
 class TcpEndpoint : public Endpoint {
@@ -365,11 +493,10 @@ public:
     ~TcpEndpoint() override;
 
     int write_msg(const struct buffer *pbuf) override;
-    int flush_pending_msgs() override { return -ENOSYS; }
+    int flush_pending_msgs() override;
     bool is_valid() override { return _valid; };
-    bool is_critical() override { return false; };
 
-    Endpoint::AcceptState accept_msg(const struct buffer *pbuf) const;
+    Endpoint::AcceptState accept_msg(const struct buffer *pbuf) const override;
 
     int accept(int listener_fd);        ///< accept incoming connection
     bool setup(TcpEndpointConfig conf); ///< open connection and apply config
@@ -379,6 +506,10 @@ public:
     static const ConfFile::OptionsTable option_table[];
     static const char *section_pattern;
     static bool validate_config(const TcpEndpointConfig &config);
+
+    void add_no_coalesce_msg_id(uint32_t msg_id) { _coalesce_nodelay.insert(msg_id); }
+
+    void set_invalid() { _valid = false; }
 
 protected:
     bool open(const std::string &ip, unsigned long port);
@@ -390,6 +521,14 @@ protected:
     void _schedule_reconnect();
     bool _retry_timeout_cb(void *data);
 
+    void _schedule_write();
+    bool _write_scheduled = false;
+
+    Timeout *_write_schedule_timer = nullptr;
+
+    unsigned int _coalesce_bytes = 0UL; // max coalescence size
+    unsigned long _coalesce_ms = 0UL;   // max time to hold data to try to coalesce packets together
+
 private:
     std::string _ip{};
     unsigned long _port = 0;
@@ -399,4 +538,5 @@ private:
     int _retry_timeout = 0; // disable retry by default
     struct sockaddr_in sockaddr;
     struct sockaddr_in6 sockaddr6;
+    std::set<uint32_t> _coalesce_nodelay{}; // immediately send if a mavlink msg_id is in this set
 };

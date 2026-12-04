@@ -38,6 +38,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/timerfd.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -47,8 +48,9 @@
 
 #include "mainloop.h"
 
-#define RX_BUF_MAX_SIZE (MAVLINK_MAX_PACKET_LEN * 4)
-#define TX_BUF_MAX_SIZE (8U * 1024U)
+#define RX_BUF_MAX_SIZE    (MAVLINK_MAX_PACKET_LEN * 4)
+#define TX_BUF_MAX_SIZE    (8U * 1024U)
+#define MSG_CACHE_MAX_SIZE (2048U)
 
 #define UART_BAUD_RETRY_SEC 5
 
@@ -73,6 +75,8 @@ const ConfFile::OptionsTable UartEndpoint::option_table[] = {
     {"AllowSrcSysIn",   false, ConfFile::parse_uint8_vector,    OPTIONS_TABLE_STRUCT_FIELD(UartEndpointConfig, allow_src_sys_in)},
     {"BlockSrcSysIn",   false, ConfFile::parse_uint8_vector,    OPTIONS_TABLE_STRUCT_FIELD(UartEndpointConfig, block_src_sys_in)},
     {"group",           false, ConfFile::parse_stdstring,       OPTIONS_TABLE_STRUCT_FIELD(UartEndpointConfig, group)},
+    {"MsgThrottling",   false, ConfFile::parse_pair_vector,     OPTIONS_TABLE_STRUCT_FIELD(UartEndpointConfig, message_throttling)},
+    {"ThrottleCache",   false, ConfFile::parse_uint32_vector,   OPTIONS_TABLE_STRUCT_FIELD(UartEndpointConfig, throttle_cache)},
     {}
 };
 
@@ -95,6 +99,11 @@ const ConfFile::OptionsTable UdpEndpoint::option_table[] = {
     {"AllowSrcSysIn",   false,  ConfFile::parse_uint8_vector,   OPTIONS_TABLE_STRUCT_FIELD(UdpEndpointConfig, allow_src_sys_in)},
     {"BlockSrcSysIn",   false,  ConfFile::parse_uint8_vector,   OPTIONS_TABLE_STRUCT_FIELD(UdpEndpointConfig, block_src_sys_in)},
     {"group",           false,  ConfFile::parse_stdstring,      OPTIONS_TABLE_STRUCT_FIELD(UdpEndpointConfig, group)},
+    {"CoalesceBytes",   false,  ConfFile::parse_ul,             OPTIONS_TABLE_STRUCT_FIELD(UdpEndpointConfig, coalesce_bytes)},
+    {"CoalesceMs",      false,  ConfFile::parse_ul,             OPTIONS_TABLE_STRUCT_FIELD(UdpEndpointConfig, coalesce_ms)},
+    {"CoalesceNoDelay", false,  ConfFile::parse_uint32_vector,  OPTIONS_TABLE_STRUCT_FIELD(UdpEndpointConfig, coalesce_nodelay)},
+    {"MsgThrottling",   false,  ConfFile::parse_pair_vector,    OPTIONS_TABLE_STRUCT_FIELD(UdpEndpointConfig, message_throttling)},
+    {"ThrottleCache",   false,  ConfFile::parse_uint32_vector,  OPTIONS_TABLE_STRUCT_FIELD(UdpEndpointConfig, throttle_cache)},
     {}
 };
 
@@ -116,6 +125,11 @@ const ConfFile::OptionsTable TcpEndpoint::option_table[] = {
     {"AllowSrcSysIn",   false,  ConfFile::parse_uint8_vector,   OPTIONS_TABLE_STRUCT_FIELD(TcpEndpointConfig, allow_src_sys_in)},
     {"BlockSrcSysIn",   false,  ConfFile::parse_uint8_vector,   OPTIONS_TABLE_STRUCT_FIELD(TcpEndpointConfig, block_src_sys_in)},
     {"group",           false,  ConfFile::parse_stdstring,      OPTIONS_TABLE_STRUCT_FIELD(TcpEndpointConfig, group)},
+    {"CoalesceBytes",   false,  ConfFile::parse_ul,             OPTIONS_TABLE_STRUCT_FIELD(TcpEndpointConfig, coalesce_bytes)},
+    {"CoalesceMs",      false,  ConfFile::parse_ul,             OPTIONS_TABLE_STRUCT_FIELD(TcpEndpointConfig, coalesce_ms)},
+    {"CoalesceNoDelay", false,  ConfFile::parse_uint32_vector,  OPTIONS_TABLE_STRUCT_FIELD(TcpEndpointConfig, coalesce_nodelay)},
+    {"MsgThrottling",   false,  ConfFile::parse_pair_vector,    OPTIONS_TABLE_STRUCT_FIELD(TcpEndpointConfig, message_throttling)},
+    {"ThrottleCache",   false,  ConfFile::parse_uint32_vector,  OPTIONS_TABLE_STRUCT_FIELD(TcpEndpointConfig, throttle_cache)},
     {}
 };
 // clang-format on
@@ -214,7 +228,11 @@ Endpoint::~Endpoint()
 bool Endpoint::handle_canwrite()
 {
     int r = flush_pending_msgs();
-    return r == -EAGAIN;
+
+    // A short write leaves the rest of the backlog queued, so keep EPOLLOUT armed for it.
+    // If the flush ever returns 0 on a non-empty buffer, the fd stays writable,
+    // thus EPOLLOUT re-fires every iteration and we busy loop
+    return r == -EAGAIN || (r > 0 && tx_buf.len > 0);
 }
 
 int Endpoint::handle_read()
@@ -230,6 +248,12 @@ int Endpoint::handle_read()
 
         // check incoming message filters
         if (!allowed_by_dedup(&buf)) {
+            /*
+             * Even if we discard the message because of de-duplication, we still register
+             * the fact that such (sys_id,comp_id) is reachable through this endpoint
+            */
+            _add_sys_comp_id(buf.curr.src_sysid, buf.curr.src_compid);
+
             if (Log::get_max_level() >= Log::Level::DEBUG) {
                 log_trace("Message %u discarded by de-duplication", buf.curr.msg_id);
             }
@@ -559,30 +583,228 @@ Endpoint::AcceptState Endpoint::accept_msg(const struct buffer *pbuf) const
         return Endpoint::AcceptState::Filtered;
     }
 
-    // Message is broadcast on sysid or sysid is non-existent: accept msg
-    if (pbuf->curr.target_sysid == 0 || pbuf->curr.target_sysid == -1) {
-        return Endpoint::AcceptState::Accepted;
+    // Determine whether this endpoint is a routing target for the message
+    const bool accepted =
+        // Message is broadcast on sysid or target sysid is non-existent
+        (pbuf->curr.target_sysid == 0 || pbuf->curr.target_sysid == -1)
+        // This endpoint has the target of message (sys and comp id)
+        || (pbuf->curr.target_compid > 0
+            && has_sys_comp_id(pbuf->curr.target_sysid, pbuf->curr.target_compid))
+        // This endpoint has the target sysid, and the target compid is broadcast or non-existent
+        || ((pbuf->curr.target_compid == 0 || pbuf->curr.target_compid == -1)
+            && has_sys_id(pbuf->curr.target_sysid))
+        // This endpoint has the sniffer_sysid
+        || ((sniffer_sysid != 0) && has_sys_id(sniffer_sysid));
+
+    // Reject everything this endpoint is not a target for
+    if (!accepted) {
+        return Endpoint::AcceptState::Rejected;
     }
 
-    // This endpoint has the target of message (sys and comp id): accept
-    if (pbuf->curr.target_compid > 0
-        && has_sys_comp_id(pbuf->curr.target_sysid, pbuf->curr.target_compid)) {
-        return Endpoint::AcceptState::Accepted;
+    // Check throttling rules if enabled
+    if (is_throttling_enabled(pbuf)) {
+        const bool should_be_cached = _throttle_cache_msg_ids.count(pbuf->curr.msg_id) != 0;
+
+        if (should_throttle_msg(pbuf)) {
+            // Message is too frequent. Cache it if we must not lose it, otherwise discard it
+            return should_be_cached ? Endpoint::AcceptState::Cached
+                                    : Endpoint::AcceptState::Throttled;
+        }
+
+        // Due for sending but we append it to the cache anyways to maintain ordering
+        if (should_be_cached && has_cached_msg_id(pbuf->curr.msg_id)) {
+            return Endpoint::AcceptState::Cached;
+        }
     }
 
-    // This endpoint has the target of message (sysid, but compid is broadcast or non-existent):
-    // accept
-    if ((pbuf->curr.target_compid == 0 || pbuf->curr.target_compid == -1)
-        && has_sys_id(pbuf->curr.target_sysid)) {
-        return Endpoint::AcceptState::Accepted;
-    }
-    // This endpoint has the sniffer_sysid: accept
-    if ((sniffer_sysid != 0) && has_sys_id(sniffer_sysid)) {
-        return Endpoint::AcceptState::Accepted;
+    return Endpoint::AcceptState::Accepted;
+}
+
+bool Endpoint::is_throttling_enabled(uint32_t msg_id) const
+{
+    // Check if message throttling is enabled for such message id
+    return msg_id != UINT32_MAX && !_message_throttle_map.empty()
+        && _message_throttle_map.count(msg_id);
+}
+
+bool Endpoint::should_throttle_msg(uint32_t msg_id) const
+{
+    const auto entry = _message_throttle_map.find(msg_id);
+    if (entry == _message_throttle_map.end())
+        return false; // not throttled
+
+    const throttle_info &thr_info = entry->second;
+    if (thr_info.rate < FLT_EPSILON)
+        return false; // invalid rate or throttling disabled
+
+    const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+    if (now < thr_info.next_timestamp)
+        return true;
+
+    return false;
+}
+
+void Endpoint::update_throttle_info(uint32_t msg_id)
+{
+    const auto entry = _message_throttle_map.find(msg_id);
+    if (entry == _message_throttle_map.end())
+        return; // not throttled, no timestamp to advance
+
+    throttle_info &thr_info = entry->second;
+    const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+    const auto period = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::duration<float>(1.f / thr_info.rate));
+
+    // We haven't received any new message in a while: reset next timestamp
+    if (now > thr_info.next_timestamp + 2 * period) {
+        thr_info.next_timestamp = now;
     }
 
-    // Reject everything else
-    return Endpoint::AcceptState::Rejected;
+    // Compute next timestamp
+    thr_info.next_timestamp += period;
+}
+
+void Endpoint::throttle_cache_add_msg_id(uint32_t msg_id)
+{
+    // Caching only makes sense for a throttled message, warn the user.
+    if (!is_throttling_enabled(msg_id)) {
+        log_warning("%s Endpoint %s: ThrottleCache for message ID %u has no effect until message "
+                    "throttling is enabled for it",
+                    _type.c_str(),
+                    _name.c_str(),
+                    msg_id);
+    }
+
+    _throttle_cache_msg_ids.insert(msg_id);
+}
+
+void Endpoint::cache_msg(const struct buffer *pbuf)
+{
+    // Cache full, drop the newest message so the already-queued backlog is preserved.
+    if (cache_size() >= MSG_CACHE_MAX_SIZE) {
+        _msg_cache_dropped++;
+        return;
+    }
+
+    // Append the message to the queue of its own msg_id
+    _msg_cache[pbuf->curr.msg_id].emplace_back(*pbuf);
+
+    log_debug("Endpoint %s: caching message of type %u [cache size = %zu]",
+              get_name().c_str(),
+              pbuf->curr.msg_id,
+              cache_size());
+}
+
+int Endpoint::resend_queued_msgs(uint32_t msg_id, std::deque<CachedMsg> &queue)
+{
+    while (!queue.empty()) {
+        if (should_throttle_msg(msg_id)) {
+            // not due yet
+            return 0;
+        }
+
+        struct buffer buf = queue.front().as_buffer();
+
+        log_debug("Endpoint %s: resending cached message of type %u [queued = %zu]",
+                  get_name().c_str(),
+                  msg_id,
+                  queue.size());
+
+        // Enough time has passed since last message so we can re-send it
+        const int r = write_msg(&buf);
+
+        //  The write can tear the connection down, let the caller re-check the fd
+        if (fd < 0) {
+            return r;
+        }
+
+        // If write_msg returns -ENOBUFS, it means the message was not copied to the tx_buf thus
+        // we do not remove it from the queue and will retry later
+        if (r == -ENOBUFS) {
+            log_debug("Endpoint %s: cached message of type %u not accepted (%d), retrying later",
+                      get_name().c_str(),
+                      msg_id,
+                      r);
+            return r;
+        }
+
+        update_throttle_info(msg_id);
+        queue.pop_front();
+
+        if (r < 0) {
+            return r; // congested link or hang-up
+        }
+    }
+
+    return 0;
+}
+
+std::chrono::steady_clock::time_point Endpoint::next_resend_deadline() const
+{
+    auto earliest = std::chrono::steady_clock::time_point::max();
+
+    for (const auto &queue : _msg_cache) {
+        const auto entry = _message_throttle_map.find(queue.first);
+
+        // If un-throttled at runtime, the whole queue will drain on the next pass
+        if (entry == _message_throttle_map.end()) {
+            return std::chrono::steady_clock::time_point::min();
+        }
+
+        earliest = std::min(earliest, entry->second.next_timestamp);
+    }
+
+    return earliest;
+}
+
+void Endpoint::resend_cached_msgs()
+{
+    if (_msg_cache.empty()) {
+        return;
+    }
+
+    if (fd < 0) {
+        // The connection is gone, drop the cache
+        _msg_cache.clear();
+        return;
+    }
+
+    for (auto it = _msg_cache.begin(); it != _msg_cache.end();) {
+        const int r = resend_queued_msgs(it->first, it->second);
+
+        // The write can tear the connection down, re-check the fd
+        if (fd < 0) {
+            _msg_cache.clear();
+            if (r == -EPIPE) {
+                // only TCP endpoints should return -EPIPE
+                Mainloop::get_instance().should_process_tcp_hangups = true;
+            }
+            return;
+        }
+
+        // Drop drained queues
+        if (it->second.empty()) {
+            it = _msg_cache.erase(it);
+        } else {
+            ++it;
+        }
+
+        if (r == 0) {
+            // ran dry or not due yet
+            continue;
+        }
+
+        // Congested link or hang-up. Stop draining so the remaining messages keep their
+        // order; EPOLLOUT clears the tx buffer and the resend timer retries after that.
+        if (r == -EAGAIN || r == -ENOBUFS) {
+            // If write would block, add EPOLLOUT event to get notified when it's possible to write again
+            Mainloop::get_instance().mod_fd(fd, this, EPOLLIN | EPOLLOUT);
+        } else if (r == -EPIPE) {
+            // only TCP endpoints should return -EPIPE
+            Mainloop::get_instance().should_process_tcp_hangups = true;
+        }
+        return;
+    }
 }
 
 bool Endpoint::allowed_by_dedup(const buffer *buf) const
@@ -641,6 +863,15 @@ void Endpoint::link_group_member(std::shared_ptr<Endpoint> other)
     _group_members.push_back(other);
 
     log_info("Grouped %s with %s", other->_name.c_str(), _name.c_str());
+}
+
+void Endpoint::unlink_group_member(const std::string &name)
+{
+    _group_members.erase(
+        std::remove_if(_group_members.begin(),
+                       _group_members.end(),
+                       [&name](auto member) { return member->get_name() == name; }),
+        _group_members.end());
 }
 
 bool Endpoint::_check_crc(const mavlink_msg_entry_t *msg_entry) const
@@ -710,14 +941,26 @@ uint8_t Endpoint::get_trimmed_zeros(const mavlink_msg_entry_t *msg_entry,
 
 void Endpoint::log_aggregate(unsigned int interval_sec)
 {
-    if (_incomplete_msgs > 0) {
-        log_warning("%s Endpoint [%d]%s: %u incomplete messages in the last %d seconds",
+    if (_dropped_msgs > 0) {
+        log_warning("%s Endpoint [%d]%s: %u dropped messages in the last %d seconds",
                     _type.c_str(),
                     fd,
                     _name.c_str(),
-                    _incomplete_msgs,
+                    _dropped_msgs,
                     interval_sec);
-        _incomplete_msgs = 0;
+        _dropped_msgs = 0;
+    }
+    if (_msg_cache_dropped > 0) {
+        log_warning("%s Endpoint [%d]%s: throttle cache full (%zu/%u), %u messages dropped in "
+                    "the last %d seconds",
+                    _type.c_str(),
+                    fd,
+                    _name.c_str(),
+                    cache_size(),
+                    MSG_CACHE_MAX_SIZE,
+                    _msg_cache_dropped,
+                    interval_sec);
+        _msg_cache_dropped = 0;
     }
 }
 
@@ -792,6 +1035,20 @@ bool UartEndpoint::setup(UartEndpointConfig conf)
     }
 
     this->_group_name = conf.group;
+
+    // Message throttling config
+    for (auto throttle_cfg : conf.message_throttling) {
+        if (throttle_cfg.first > UINT32_MAX) {
+            return false;
+        }
+
+        uint32_t msg_id = static_cast<uint32_t>(throttle_cfg.first);
+        this->set_message_throttling(msg_id, throttle_cfg.second);
+    }
+
+    for (auto msg_id : conf.throttle_cache) {
+        this->throttle_cache_add_msg_id(msg_id);
+    }
 
     return true;
 }
@@ -989,6 +1246,7 @@ ssize_t UartEndpoint::_read_msg(uint8_t *buf, size_t len)
         return 0;
     }
     if (r == -1) {
+        log_error("UART %s: Error reading from uart (%m)", _name.c_str());
         return -errno;
     }
 
@@ -1002,29 +1260,59 @@ int UartEndpoint::write_msg(const struct buffer *pbuf)
         return -EINVAL;
     }
 
-    /* TODO: send any pending data */
-    if (tx_buf.len > 0) {
-        ;
+    if (tx_buf.len + pbuf->len > TX_BUF_MAX_SIZE) {
+        log_trace("UART %s: Dropping message, tx buffer full", _name.c_str());
+        return -ENOBUFS;
     }
 
-    ssize_t r = ::write(fd, pbuf->data, pbuf->len);
-    if (r == -1 && errno == EAGAIN) {
+    // Append to the tx buffer
+    memcpy(&tx_buf.data[tx_buf.len], pbuf->data, pbuf->len);
+    tx_buf.len += pbuf->len;
+
+    _stat.write.total++;
+
+    // Try to flush the buffer immediately, if it does not empty the buffer
+    // return -EAGAIN so the mainloop will arm EPOLLOUT
+    int ret = flush_pending_msgs();
+    if (ret > 0 && tx_buf.len > 0) {
         return -EAGAIN;
     }
 
-    _stat.write.total++;
-    _stat.write.bytes += pbuf->len;
+    return ret;
+}
 
-    /* Incomplete packet, we warn and discard the rest */
-    if (r != (ssize_t)pbuf->len) {
-        _incomplete_msgs++;
-        log_debug("UART %s: Discarding packet, incomplete write %zd but len=%u",
-                  _name.c_str(),
-                  r,
-                  pbuf->len);
+int UartEndpoint::flush_pending_msgs()
+{
+    if (tx_buf.len == 0) {
+        log_trace("No data in tx buffer, skipping write");
+        return 0;
     }
 
-    log_trace("UART [%d]%s: Wrote %zd bytes", fd, _name.c_str(), r);
+    if (fd < 0) {
+        log_error("UART %s: Trying to write invalid fd", _name.c_str());
+        return -EINVAL;
+    }
+
+    ssize_t r = ::write(fd, tx_buf.data, tx_buf.len);
+    if (r == -1) {
+        if (errno == EAGAIN) {
+            return -EAGAIN; // the fd is just busy, EPOLLOUT will retry
+        }
+
+        log_error("UART %s: Error writing to uart (%m)", _name.c_str());
+
+        tx_buf.len = 0;
+
+        return -errno;
+    }
+
+    _stat.write.bytes += r;
+
+    tx_buf.len = std::max(ssize_t(0), (ssize_t)tx_buf.len - r);
+    // memcpy isn't safe for overlapping regions
+    memmove(tx_buf.data, &tx_buf.data[r], tx_buf.len);
+
+    log_trace("UART [%d]%s: Wrote %zd bytes, %u pending", fd, _name.c_str(), r, tx_buf.len);
 
     return r;
 }
@@ -1067,12 +1355,24 @@ UdpEndpoint::UdpEndpoint(std::string name)
 {
     bzero(&sockaddr, sizeof(sockaddr));
     bzero(&sockaddr6, sizeof(sockaddr6));
+    _write_schedule_timer = Mainloop::get_instance().add_timeout(
+        _coalesce_ms,
+        [this](void *) {
+            flush_pending_msgs();
+            return true;
+        },
+        this);
 }
 
 UdpEndpoint::~UdpEndpoint()
 {
     if (nomessage_timeout) {
         Mainloop::get_instance().del_timeout(nomessage_timeout);
+    }
+
+    if (_write_schedule_timer) {
+        Mainloop::get_instance().del_timeout(_write_schedule_timer);
+        _write_schedule_timer = nullptr;
     }
 }
 
@@ -1082,6 +1382,7 @@ bool UdpEndpoint::setup(UdpEndpointConfig conf)
         return false;
     }
 
+    this->_mode = conf.mode;
     if (!this->open(conf.address.c_str(), conf.port, conf.mode)) {
         log_error("Could not open %s:%ld", conf.address.c_str(), conf.port);
         return false;
@@ -1127,6 +1428,27 @@ bool UdpEndpoint::setup(UdpEndpointConfig conf)
 
     this->_group_name = conf.group;
 
+    // Coalescing configs
+    this->_coalesce_bytes = conf.coalesce_bytes;
+    this->_coalesce_ms = conf.coalesce_ms;
+    for (auto msg_id : conf.coalesce_nodelay) {
+        this->add_no_coalesce_msg_id(msg_id);
+    }
+
+    // Message throttling config
+    for (auto throttle_cfg : conf.message_throttling) {
+        if (throttle_cfg.first > UINT32_MAX) {
+            return false;
+        }
+
+        uint32_t msg_id = static_cast<uint32_t>(throttle_cfg.first);
+        this->set_message_throttling(msg_id, throttle_cfg.second);
+    }
+
+    for (auto msg_id : conf.throttle_cache) {
+        this->throttle_cache_add_msg_id(msg_id);
+    }
+
     return true;
 }
 
@@ -1151,7 +1473,8 @@ int UdpEndpoint::open_ipv6(const char *ip, unsigned long port, UdpEndpointConfig
     sockaddr6.sin6_port = htons(port);
 
     /* multicast address needs to listen to all, but "filter" incoming packets */
-    if (mode == UdpEndpointConfig::Mode::Server && ipv6_is_multicast(ip_str)) {
+    if ((mode == UdpEndpointConfig::Mode::Server || mode == UdpEndpointConfig::Mode::Receiver)
+        && ipv6_is_multicast(ip_str)) {
         sockaddr6.sin6_addr = in6addr_any;
 
         struct ipv6_mreq group;
@@ -1171,7 +1494,7 @@ int UdpEndpoint::open_ipv6(const char *ip, unsigned long port, UdpEndpointConfig
         sockaddr6.sin6_scope_id = ipv6_get_scope_id(ip_str);
     }
 
-    if (mode == UdpEndpointConfig::Mode::Server) {
+    if (mode == UdpEndpointConfig::Mode::Server || mode == UdpEndpointConfig::Mode::Receiver) {
         if (bind(fd, (struct sockaddr *)&sockaddr6, sizeof(sockaddr6)) < 0) {
             log_error("Error binding IPv6 socket for [%s]:%lu (%m)", ip_str, port);
             goto fail;
@@ -1203,7 +1526,7 @@ int UdpEndpoint::open_ipv4(const char *ip, unsigned long port, UdpEndpointConfig
     sockaddr.sin_addr.s_addr = inet_addr(ip);
     sockaddr.sin_port = htons(port);
 
-    if (mode == UdpEndpointConfig::Mode::Server) {
+    if (mode == UdpEndpointConfig::Mode::Server || mode == UdpEndpointConfig::Mode::Receiver) {
         if (bind(fd, (struct sockaddr *)&sockaddr, sizeof(sockaddr)) < 0) {
             log_error("Error binding IPv4 socket for %s:%lu (%m)", ip, port);
             goto fail;
@@ -1259,6 +1582,8 @@ bool UdpEndpoint::open(const char *ip, unsigned long port, UdpEndpointConfig::Mo
 
     if (mode == UdpEndpointConfig::Mode::Server) {
         log_info("Opened UDP Server [%d]%s: %s:%lu", fd, _name.c_str(), ip, port);
+    } else if (mode == UdpEndpointConfig::Mode::Receiver) {
+        log_info("Opened UDP Receiver [%d]%s: %s:%lu", fd, _name.c_str(), ip, port);
     } else {
         log_info("Opened UDP Client [%d]%s: %s:%lu", fd, _name.c_str(), ip, port);
     }
@@ -1312,6 +1637,7 @@ ssize_t UdpEndpoint::_read_msg(uint8_t *buf, size_t len)
         return 0;
     }
     if (r == -1) {
+        log_error("UDP %s: Error receiving udp packet (%m)", _name.c_str());
         return -errno;
     }
 
@@ -1323,8 +1649,79 @@ ssize_t UdpEndpoint::_read_msg(uint8_t *buf, size_t len)
     return r;
 }
 
+bool UdpEndpoint::_has_peer() const
+{
+    return this->is_ipv6 ? sockaddr6.sin6_port != 0 : sockaddr.sin_port != 0;
+}
+
 int UdpEndpoint::write_msg(const struct buffer *pbuf)
 {
+    if (!_has_peer()) {
+        log_trace("UDP %s: No one ever connected to us. No one to write for", _name.c_str());
+        return 0;
+    }
+
+    // We cannot add the new message to the coalescence or to the tx buffer -> send immediately what is scheduled
+    if (tx_buf.len > 0 && tx_buf.len + pbuf->len > _coalesce_bytes) {
+        log_trace("New message would overflow the coalescence, sending the pending ones before");
+        flush_pending_msgs();
+    }
+
+    if (tx_buf.len + pbuf->len > TX_BUF_MAX_SIZE) {
+        log_trace("UDP %s: Dropping message, tx buffer full", _name.c_str());
+        // Not queued anywhere, the caller still owns pbuf and may retry it later
+        return -ENOBUFS;
+    }
+
+    // Append new data in the tx buffer
+    memcpy(&tx_buf.data[tx_buf.len], pbuf->data, pbuf->len);
+    tx_buf.len += pbuf->len;
+
+    int ret = pbuf->len;
+
+    if (_coalesce_bytes == 0 || _coalesce_ms == 0
+        || _coalesce_nodelay.find(pbuf->curr.msg_id) != _coalesce_nodelay.end()
+        || pbuf->len > _coalesce_bytes) {
+        // Coalescing disabled, or high priority message, or new message larger than the coalescence size
+        ret = flush_pending_msgs();
+    } else {
+        // Coalescing enabled
+        // Start coalescing timer (if not already running)
+        _schedule_write();
+
+        struct itimerspec ts;
+        timerfd_gettime(_write_schedule_timer->fd, &ts);
+        double timer_seconds
+            = (double)_coalesce_ms / 1e3d - (ts.it_value.tv_sec + ts.it_value.tv_nsec / 1e9d);
+
+        log_trace("Coalescence state: size=%u/%u, timeout=%.2f/%.2f, is high prio message=%d",
+                  tx_buf.len,
+                  std::min(_coalesce_bytes, TX_BUF_MAX_SIZE),
+                  timer_seconds,
+                  _coalesce_ms / 1e3d,
+                  _coalesce_nodelay.find(pbuf->curr.msg_id) != _coalesce_nodelay.end());
+    }
+    return ret;
+}
+
+void UdpEndpoint::_schedule_write()
+{
+    if (!_write_scheduled) {
+        Mainloop::get_instance().mod_timeout(_write_schedule_timer, _coalesce_ms);
+        _write_scheduled = true;
+    }
+}
+
+int UdpEndpoint::flush_pending_msgs()
+{
+    Mainloop::get_instance().mod_timeout(_write_schedule_timer, 0);
+    _write_scheduled = false;
+
+    if (tx_buf.len == 0) {
+        log_trace("No data in tx buffer, skipping write");
+        return 0;
+    }
+
     struct sockaddr *sock;
     socklen_t addrlen;
 
@@ -1333,46 +1730,43 @@ int UdpEndpoint::write_msg(const struct buffer *pbuf)
         return -EINVAL;
     }
 
-    /* TODO: send any pending data */
-    if (tx_buf.len > 0) {
-        ;
-    }
-
-    bool sock_connected = false;
     if (this->is_ipv6) {
         addrlen = sizeof(sockaddr6);
         sock = (struct sockaddr *)&sockaddr6;
-        sock_connected = sockaddr6.sin6_port != 0;
     } else {
         addrlen = sizeof(sockaddr);
         sock = (struct sockaddr *)&sockaddr;
-        sock_connected = sockaddr.sin_port != 0;
     }
 
-    if (!sock_connected) {
+    if (!_has_peer()) {
         log_trace("UDP %s: No one ever connected to us. No one to write for", _name.c_str());
+        tx_buf.len = 0;
         return 0;
     }
 
-    ssize_t r = ::sendto(fd, pbuf->data, pbuf->len, 0, sock, addrlen);
+    ssize_t r = ::sendto(fd, tx_buf.data, tx_buf.len, 0, sock, addrlen);
     if (r == -1) {
-        if (errno != EAGAIN && errno != ECONNREFUSED && errno != ENETUNREACH) {
+        if (errno == EAGAIN) {
+            return -EAGAIN; // the socket is just busy, EPOLLOUT will retry
+        }
+
+        // An absent peer (ECONNREFUSED) or a link that is down (ENETUNREACH) is
+        // expected and stays quiet
+        if (errno != ECONNREFUSED && errno != ENETUNREACH) {
             log_error("UDP %s: Error sending udp packet (%m)", _name.c_str());
         }
+
+        tx_buf.len = 0;
+
         return -errno;
     };
 
     _stat.write.total++;
-    _stat.write.bytes += pbuf->len;
+    _stat.write.bytes += r;
 
-    /* Incomplete packet, we warn and discard the rest */
-    if (r != (ssize_t)pbuf->len) {
-        _incomplete_msgs++;
-        log_debug("UDP %s: Discarding packet, incomplete write %zd but len=%u",
-                  _name.c_str(),
-                  r,
-                  pbuf->len);
-    }
+    tx_buf.len = std::max(ssize_t(0), (ssize_t)tx_buf.len - r);
+    // memcpy isn't safe for overlapping regions
+    memmove(tx_buf.data, &tx_buf.data[r], tx_buf.len);
 
     log_trace("UDP [%d]%s: Wrote %zd bytes", fd, _name.c_str(), r);
 
@@ -1400,6 +1794,8 @@ int UdpEndpoint::parse_udp_mode(const char *val, size_t val_len, void *storage, 
         *udp_mode = UdpEndpointConfig::Mode::Server;
     } else if (memcaseeq(val, val_len, "server", sizeof("server") - 1)) {
         *udp_mode = UdpEndpointConfig::Mode::Server;
+    } else if (memcaseeq(val, val_len, "receiver", sizeof("receiver") - 1)) {
+        *udp_mode = UdpEndpointConfig::Mode::Receiver;
     } else {
         log_error("Unknown 'mode' key: %.*s", (int)val_len, val);
         return -EINVAL;
@@ -1430,11 +1826,29 @@ bool UdpEndpoint::validate_config(const UdpEndpointConfig &config)
     }
 
     if (config.mode != UdpEndpointConfig::Mode::Client
-        && config.mode != UdpEndpointConfig::Mode::Server) {
+        && config.mode != UdpEndpointConfig::Mode::Server
+        && config.mode != UdpEndpointConfig::Mode::Receiver) {
         return false;
     }
 
     return true;
+}
+
+Endpoint::AcceptState UdpEndpoint::accept_msg(const struct buffer *pbuf) const
+{
+    // reject when UDP endpoint is in receiver mode
+    if (this->_mode == UdpEndpointConfig::Mode::Receiver) {
+        log_trace("Endpoint [%d]%s: in Receiver mode, not sending back any msg", fd, _name.c_str());
+        return Endpoint::AcceptState::Filtered;
+    }
+
+    // reject when there is no peer to send to
+    if (!_has_peer()) {
+        return Endpoint::AcceptState::Rejected;
+    }
+
+    // otherwise: refer to standard accept rules
+    return Endpoint::accept_msg(pbuf);
 }
 
 TcpEndpoint::TcpEndpoint(std::string name)
@@ -1442,10 +1856,27 @@ TcpEndpoint::TcpEndpoint(std::string name)
 {
     bzero(&sockaddr, sizeof(sockaddr));
     bzero(&sockaddr6, sizeof(sockaddr6));
+
+    if (this->_name == "dynamic") {
+        this->_coalesce_bytes = 5000;
+        this->_coalesce_ms = 33;
+    }
+
+    _write_schedule_timer = Mainloop::get_instance().add_timeout(
+        _coalesce_ms,
+        [this](void *) {
+            flush_pending_msgs();
+            return true;
+        },
+        this);
 }
 
 TcpEndpoint::~TcpEndpoint()
 {
+    if (_write_schedule_timer) {
+        Mainloop::get_instance().del_timeout(_write_schedule_timer);
+        _write_schedule_timer = nullptr;
+    }
     close();
 }
 
@@ -1498,6 +1929,27 @@ bool TcpEndpoint::setup(TcpEndpointConfig conf)
     }
 
     this->_group_name = conf.group;
+
+    // Coalescing configs
+    this->_coalesce_bytes = conf.coalesce_bytes;
+    this->_coalesce_ms = conf.coalesce_ms;
+    for (auto msg_id : conf.coalesce_nodelay) {
+        this->add_no_coalesce_msg_id(msg_id);
+    }
+
+    // Message throttling config
+    for (auto throttle_cfg : conf.message_throttling) {
+        if (throttle_cfg.first > UINT32_MAX) {
+            return false;
+        }
+
+        uint32_t msg_id = static_cast<uint32_t>(throttle_cfg.first);
+        this->set_message_throttling(msg_id, throttle_cfg.second);
+    }
+
+    for (auto msg_id : conf.throttle_cache) {
+        this->throttle_cache_add_msg_id(msg_id);
+    }
 
     if (!this->open(conf.address, conf.port)) {
         log_warning("Could not open %s:%ld, re-trying every %d sec",
@@ -1665,6 +2117,7 @@ ssize_t TcpEndpoint::_read_msg(uint8_t *buf, size_t len)
         return 0;
     }
     if (r == -1) {
+        log_error("TCP %s: Error receiving tcp packet (%m)", _name.c_str());
         return -errno;
     }
 
@@ -1684,17 +2137,79 @@ ssize_t TcpEndpoint::_read_msg(uint8_t *buf, size_t len)
 
 int TcpEndpoint::write_msg(const struct buffer *pbuf)
 {
+    // We cannot add the new message to the coalescence -> send immediately what is scheduled
+    if (tx_buf.len > 0 && tx_buf.len + pbuf->len > _coalesce_bytes) {
+        log_trace("New message would overflow the coalescence, sending the pending ones before");
+        flush_pending_msgs();
+    }
+
+    if (tx_buf.len + pbuf->len > TX_BUF_MAX_SIZE) {
+        log_trace("TCP %s: Dropping message, tx buffer full", _name.c_str());
+        // Not queued anywhere: the caller still owns pbuf and may retry it later
+        return -ENOBUFS;
+    }
+
+    // Append new data in the tx buffer
+    memcpy(&tx_buf.data[tx_buf.len], pbuf->data, pbuf->len);
+    tx_buf.len += pbuf->len;
+
+    int ret = pbuf->len;
+
+    if (_coalesce_bytes == 0 || _coalesce_ms == 0
+        || _coalesce_nodelay.find(pbuf->curr.msg_id) != _coalesce_nodelay.end()
+        || pbuf->len > _coalesce_bytes) {
+        log_trace("DEBUG %s %d %d %d %d",
+                  this->get_name().c_str(),
+                  _coalesce_bytes == 0,
+                  _coalesce_ms == 0,
+                  _coalesce_nodelay.find(pbuf->curr.msg_id) != _coalesce_nodelay.end(),
+                  pbuf->len > _coalesce_bytes);
+        // Coalescing disabled, or high priority message, or new message larger than the coalescence size
+        ret = flush_pending_msgs();
+    } else {
+        // Coalescing enabled
+        // Start coalescing timer (if not already running)
+        _schedule_write();
+
+        struct itimerspec ts;
+        timerfd_gettime(_write_schedule_timer->fd, &ts);
+        double timer_seconds
+            = (double)_coalesce_ms / 1e3d - (ts.it_value.tv_sec + ts.it_value.tv_nsec / 1e9d);
+
+        log_trace("Coalescence state: size=%u/%u, timeout=%.2f/%.2f, is high prio message=%d",
+                  tx_buf.len,
+                  _coalesce_bytes,
+                  timer_seconds,
+                  _coalesce_ms / 1e3d,
+                  _coalesce_nodelay.find(pbuf->curr.msg_id) != _coalesce_nodelay.end());
+    }
+    return ret;
+}
+
+void TcpEndpoint::_schedule_write()
+{
+    if (!_write_scheduled) {
+        Mainloop::get_instance().mod_timeout(_write_schedule_timer, _coalesce_ms);
+        _write_scheduled = true;
+    }
+}
+
+int TcpEndpoint::flush_pending_msgs()
+{
+    Mainloop::get_instance().mod_timeout(_write_schedule_timer, 0);
+    _write_scheduled = false;
+
+    if (tx_buf.len == 0) {
+        log_trace("No data in tx buffer, skipping write");
+        return 0;
+    }
+
     struct sockaddr *sock;
     socklen_t addrlen;
 
     if (fd < 0) {
         // skip this endpoint if not connected (e.g. during reconnect)
         return 0;
-    }
-
-    /* TODO: send any pending data */
-    if (tx_buf.len > 0) {
-        ;
     }
 
     if (this->is_ipv6) {
@@ -1705,11 +2220,17 @@ int TcpEndpoint::write_msg(const struct buffer *pbuf)
         addrlen = sizeof(sockaddr);
     }
 
-    ssize_t r = ::sendto(fd, pbuf->data, pbuf->len, 0, sock, addrlen);
+    ssize_t r = ::sendto(fd, tx_buf.data, tx_buf.len, 0, sock, addrlen);
     if (r == -1) {
-        if (errno != EAGAIN && errno != ECONNREFUSED) {
+        if (errno == EAGAIN) {
+            return -EAGAIN; // the socket is just busy, EPOLLOUT will retry
+        }
+
+        if (errno != ECONNREFUSED) {
             log_error("TCP %s: Error sending tcp packet (%m)", _name.c_str());
         }
+        tx_buf.len = 0;
+
         if (errno == EPIPE) {
             if (_retry_timeout > 0) {
                 this->_schedule_reconnect();
@@ -1722,16 +2243,11 @@ int TcpEndpoint::write_msg(const struct buffer *pbuf)
     };
 
     _stat.write.total++;
-    _stat.write.bytes += pbuf->len;
+    _stat.write.bytes += r;
 
-    /* Incomplete packet, we warn and discard the rest */
-    if (r != (ssize_t)pbuf->len) {
-        _incomplete_msgs++;
-        log_debug("TCP %s: Discarding packet, incomplete write %zd but len=%u",
-                  _name.c_str(),
-                  r,
-                  pbuf->len);
-    }
+    tx_buf.len = std::max(ssize_t(0), (ssize_t)tx_buf.len - r);
+    // memcpy isn't safe for overlapping regions
+    memmove(tx_buf.data, &tx_buf.data[r], tx_buf.len);
 
     log_trace("TCP [%d]%s: Wrote %zd bytes", fd, _name.c_str(), r);
 
@@ -1759,6 +2275,7 @@ void TcpEndpoint::close()
     }
 
     fd = -1;
+    tx_buf.len = 0;
 }
 
 bool TcpEndpoint::validate_config(const TcpEndpointConfig &config)

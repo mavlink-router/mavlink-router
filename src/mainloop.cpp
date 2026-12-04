@@ -20,11 +20,16 @@
 #include <assert.h>
 #include <signal.h>
 #include <sys/epoll.h>
+#include <sys/stat.h>
 #include <sys/timerfd.h>
+#include <sys/un.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <memory>
+#include <sstream>
 
 #include <common/log.h>
 #include <common/util.h>
@@ -66,6 +71,9 @@ Mainloop &Mainloop::init()
 
 void Mainloop::teardown()
 {
+    _instance._resend_scheduled = false;
+    _instance._resend_timer = nullptr;
+
     _initialized = false;
 }
 
@@ -144,11 +152,15 @@ int Mainloop::write_msg(const std::shared_ptr<Endpoint> &e, const struct buffer 
 {
     int r = e->write_msg(buf);
 
+    if (r == -ENOBUFS) {
+        e->count_dropped_msg();
+    }
+
     /*
-     * If endpoint would block, add EPOLLOUT event to get notified when it's
-     * possible to write again
+     * If the endpoint would block, or its tx buffer is already full, arm EPOLLOUT
+     * event to get notified when it's possible to write again
      */
-    if (r == -EAGAIN) {
+    if (r == -EAGAIN || r == -ENOBUFS) {
         mod_fd(e->fd, e.get(), EPOLLIN | EPOLLOUT);
     }
 
@@ -174,10 +186,42 @@ void Mainloop::route_msg(struct buffer *buf)
             if (write_msg(e, buf) == -EPIPE) { // only TCP endpoints should return -EPIPE
                 should_process_tcp_hangups = true;
             }
+
+            // Update throttling time info if the mechanism is enabled on this endpoint
+            if (e->is_throttling_enabled(buf)) {
+                e->update_throttle_info(buf);
+            }
+
             unknown = false;
             break;
         case Endpoint::AcceptState::Filtered:
             log_trace("Endpoint [%d] filtered out message %u to %d/%d from %u/%u",
+                      e->fd,
+                      buf->curr.msg_id,
+                      buf->curr.target_sysid,
+                      buf->curr.target_compid,
+                      buf->curr.src_sysid,
+                      buf->curr.src_compid);
+            unknown = false;
+            break;
+        case Endpoint::AcceptState::Throttled:
+            // Discard the message for throttling reasons
+            log_trace(
+                "Endpoint [%d] discarded message %u to %d/%d from %u/%u for throttling reasons",
+                e->fd,
+                buf->curr.msg_id,
+                buf->curr.target_sysid,
+                buf->curr.target_compid,
+                buf->curr.src_sysid,
+                buf->curr.src_compid);
+            unknown = false;
+            break;
+        case Endpoint::AcceptState::Cached:
+            // Critical messages are cached and relayed slowly to avoid drops during throttling
+            e->cache_msg(buf);
+            schedule_resend();
+
+            log_trace("Endpoint [%d] cached message %u to %d/%d from %u/%u for throttling reasons",
                       e->fd,
                       buf->curr.msg_id,
                       buf->curr.target_sysid,
@@ -242,6 +286,220 @@ accept_error:
     delete tcp;
 }
 
+void Mainloop::handle_command_pipe()
+{
+    char buf[1024];
+    auto bytes = read(g_commands_fd, buf, sizeof(buf) - 1);
+    char *cmd = buf;
+
+    if (bytes < 0) {
+        log_error("Command Server: Error");
+    } else {
+        buf[bytes] = '\0';
+        log_debug("Command Server: Read %zd bytes: %s", bytes, buf);
+
+        char *current_new_line = strchr(cmd, '\n');
+        while (current_new_line != NULL) {
+            *current_new_line = '\0';
+            char *command = cmd;
+            cmd = current_new_line + 1;
+            current_new_line = strchr(cmd, '\n');
+
+            // Parse command
+            std::vector<std::string> a;
+            char *pch = strtok(command, " ");
+            while (pch != NULL) {
+                a.push_back(std::string(pch));
+                pch = strtok(NULL, " \n");
+            }
+
+            if (a[0] == "add") {
+                // Add command
+                // add UDP Name IP Port Mode Group CoalesceBytes CoalesceMs CoalesceNoDelay
+                // a0  a1   a2  a3  a4   a5   a6        a7          a8           a9
+                //  allow_msg_id_out block_msg_id_out allow_src_comp_out block_src_comp_out allow_src_sys_out block_src_sys_out allow_msg_id_in
+                //        a10               a11              a12                  a13             a14                a15              a16
+                //  block_msg_id_in allow_src_comp_in block_src_comp_in allow_src_sys_in block_src_sys_in
+                //           a17           a18                a19             a20              a21
+
+                std::set<unsigned> argc_options = {6, 7, 10, 22};
+
+                // Sanity checks
+                if (!argc_options.count(a.size()) || a[1] != "udp") {
+                    log_debug("Command Server: add command usage:\n\tadd <protocol> "
+                              "<endpoint_name> <IP> <port> <endpoint_mode>");
+                    log_debug("Additional optional parameters for grouping and coalescing are: "
+                              "<group> <coalesce_bytes> <coalesce_ms> <coalesce_no_delay>");
+                    log_debug(
+                        "Additional optional parameters for filtering are: <allow_msg_id_out> "
+                        "<block_msg_id_out> <allow_src_comp_out> <block_src_comp_out>");
+                    log_debug("<allow_src_sys_out> <block_src_sys_out> <allow_msg_id_in> "
+                              "<block_msg_id_in> <allow_src_comp_in> <block_src_comp_in> "
+                              "<allow_src_sys_in> <block_src_sys_in>");
+                    log_debug("Set the optional fields you wish to leave unconfigured to \"NULL\"");
+                    continue;
+                }
+                int port = atoi(a[4].c_str());
+                if (port <= 0) {
+                    log_trace("Malformed port in add command");
+                    continue;
+                }
+                auto to_create = std::find_if(
+                    g_endpoints.begin(),
+                    g_endpoints.end(),
+                    [&a](const std::shared_ptr<Endpoint> &e) { return e->get_name() == a[2]; });
+                if (to_create != g_endpoints.end()) {
+                    log_trace("Endpoint named \"%s\" already exists, please choose another name",
+                              a[2].c_str());
+                    continue;
+                }
+
+                // Command to UDP endpoint configuration
+                UdpEndpointConfig conf{};
+
+                conf.name = a[2];
+                conf.address = a[3];
+                conf.port = port;
+
+                // UDP endpoint mode
+                if (a[5] == "server" || a[5] == "Server") {
+                    conf.mode = UdpEndpointConfig::Mode::Server;
+                } else if (a[5] == "eavesdropping" || a[5] == "Eavesdropping") {
+                    conf.mode = UdpEndpointConfig::Mode::Server;
+                } else if (a[5] == "receiver" || a[5] == "Receiver") {
+                    conf.mode = UdpEndpointConfig::Mode::Receiver;
+                } else if (a[5] == "client" || a[5] == "Client") {
+                    conf.mode = UdpEndpointConfig::Mode::Client;
+                } else {
+                    conf.mode = UdpEndpointConfig::Mode::Client;
+                }
+
+                if (a.size() > 6) { // group name provided
+                    conf.group = a[6] == "NULL" ? "" : a[6];
+                }
+
+                if (a.size() > 7) { // coalescence config provided
+                    conf.coalesce_bytes = a[7] == "NULL" ? 0 : atoi(a[7].c_str());
+                    conf.coalesce_ms = a[8] == "NULL" ? 0 : atoi(a[8].c_str());
+                    parse_into_vector(a[9], conf.coalesce_nodelay);
+                }
+
+                if (a.size() > 10) { // filtering config provided
+                    parse_into_vector(a[10], conf.allow_msg_id_out);
+                    parse_into_vector(a[11], conf.block_msg_id_out);
+                    parse_into_vector(a[12], conf.allow_src_comp_out);
+                    parse_into_vector(a[14], conf.block_src_comp_out);
+                    parse_into_vector(a[14], conf.allow_src_sys_out);
+                    parse_into_vector(a[15], conf.block_src_sys_out);
+                    parse_into_vector(a[16], conf.allow_msg_id_in);
+                    parse_into_vector(a[17], conf.block_msg_id_in);
+                    parse_into_vector(a[18], conf.allow_src_comp_in);
+                    parse_into_vector(a[19], conf.block_src_comp_in);
+                    parse_into_vector(a[20], conf.allow_src_sys_in);
+                    parse_into_vector(a[21], conf.block_src_sys_in);
+                }
+
+                // UDP endpoint configuration to instance
+                auto dynamic_udp = std::make_shared<UdpEndpoint>(conf.name);
+                if (!dynamic_udp->setup(conf)) {
+                    log_debug("Command Server: Could not open dynamic endpoint on %s:%d",
+                              a[3].c_str(),
+                              port);
+                    continue;
+                }
+
+                g_endpoints.emplace_back(dynamic_udp);
+                auto endpoint = g_endpoints.back();
+                this->add_fd(endpoint->fd, endpoint.get(), EPOLLIN);
+
+                // Update endpoints groups
+                if (!endpoint->get_group_name().empty()) {
+                    for (auto other : g_endpoints) { // find other endpoints in group
+                        if (other != endpoint
+                            && other->get_group_name() == endpoint->get_group_name()) {
+                            endpoint->link_group_member(other);
+                            other->link_group_member(endpoint);
+                        }
+                    }
+                }
+            } else if (a[0] == "remove") {
+                // Remove command
+                // remove Name
+                //   a0    a1
+
+                // Sanity checks
+                if (a.size() != 2) {
+                    log_debug("Command Server: remove command usage: \n\tremove <endpoint_name>");
+                    continue;
+                }
+
+                // Remove dynamic endpoint
+                // Update groups
+                for (auto e : g_endpoints) {
+                    e->unlink_group_member(a[1]);
+                }
+
+                auto to_delete = std::find_if(
+                    g_endpoints.begin(),
+                    g_endpoints.end(),
+                    [&a](const std::shared_ptr<Endpoint> e) { return e->get_name() == a[1]; });
+
+                if (to_delete == g_endpoints.end()) {
+                    log_debug("No endpoint named %s", a[1].c_str());
+                } else {
+                    // Delete fd
+                    this->remove_fd(to_delete->get()->fd);
+                    // Remove from endpoint list
+                    g_endpoints.erase(to_delete);
+                    log_info("Removed endpoint %s", a[1].c_str());
+                }
+            } else if (a[0] == "throttle") {
+                // Throttle command
+                // throttle Name msg_id rate
+                //    a0     a1    a2    a3
+
+                // Sanity checks
+                if (a.size() != 4) {
+                    log_error("Command Server: throttle command usage: \n\tthrottle "
+                              "<endpoint_name> <msg_id> <rate>");
+                    continue;
+                }
+
+                auto to_update = std::find_if(
+                    g_endpoints.begin(),
+                    g_endpoints.end(),
+                    [&a](const std::shared_ptr<Endpoint> e) { return e->get_name() == a[1]; });
+
+                if (to_update == g_endpoints.end()) {
+                    log_error("No endpoint named %s", a[1].c_str());
+                } else {
+                    to_update->get()->set_message_throttling(atol(a[2].c_str()),
+                                                             atof(a[3].c_str()));
+                    log_info("Endpoint %s: updated message %s rate to %sHz",
+                             a[1].c_str(),
+                             a[2].c_str(),
+                             a[3].c_str());
+                }
+
+            } else {
+                log_debug("Command Server: Unsupported command \'%s\'", a[0].c_str());
+            }
+        }
+    }
+}
+
+template <typename T>
+void Mainloop::parse_into_vector(const std::string &command, std::vector<T> &vector)
+{
+    if (command == "NULL")
+        return;
+
+    std::istringstream arguments{command};
+    for (std::string token; std::getline(arguments, token, ',');) {
+        vector.push_back(atoi(token.c_str()));
+    }
+}
+
 int Mainloop::loop()
 {
     const int max_events = 8;
@@ -272,6 +530,17 @@ int Mainloop::loop()
                 continue;
             }
 
+            if (events[i].data.ptr == &g_commands_fd) {
+                if (events[i].events & (EPOLLERR | EPOLLHUP)) {
+                    // Reopen the command pipe if there was an error in reading it
+                    clean_command_pipe();
+                    open_command_pipe(command_pipe_path);
+                }
+
+                handle_command_pipe();
+                continue;
+            }
+
             auto *p = static_cast<Pollable *>(events[i].data.ptr);
 
             if (events[i].events & EPOLLIN) {
@@ -289,13 +558,21 @@ int Mainloop::loop()
             }
 
             if (events[i].events & EPOLLERR) {
-                log_error("poll error for fd %i", p->fd);
+                auto tcp_endpoint = dynamic_cast<TcpEndpoint *>(p);
+                if (tcp_endpoint) {
+                    // If we get EPOLLERR for TCP we close the connection.
+                    // If the connection was closed cleanly we also get EPOLLHUP.
+                    tcp_endpoint->set_invalid();
+                    should_process_tcp_hangups = true;
+                    if (events[i].events & EPOLLHUP) {
+                        log_debug("Got EPOLLHUP for TCP connection, fd %i.", p->fd);
+                    } else {
+                        log_warning("Poll error for TCP connection, fd %i, closing.", p->fd);
+                    }
 
-                if (p->is_critical()) {
-                    log_error("Critical fd %i got error, exiting", p->fd);
-                    request_exit(EXIT_FAILURE);
                 } else {
-                    log_debug("Non-critical fd %i, error is okay.", p->fd);
+                    log_error("Critical error for fd %i, exiting", p->fd);
+                    request_exit(EXIT_FAILURE);
                 }
             }
         }
@@ -312,6 +589,7 @@ int Mainloop::loop()
     }
 
     clear_endpoints();
+    clean_command_pipe();
 
     // free all remaning Timeouts
     while (_timeouts != nullptr) {
@@ -321,15 +599,18 @@ int Mainloop::loop()
         delete current;
     }
 
+    _resend_scheduled = false;
+    _resend_timer = nullptr;
+
     return _retcode;
 }
 
 bool Mainloop::_log_aggregate_timeout(void *data)
 {
     if (_errors_aggregate.msg_to_unknown > 0) {
-        log_warning("%u messages to unknown endpoints in the last %d seconds",
-                    _errors_aggregate.msg_to_unknown,
-                    LOG_AGGREGATE_INTERVAL_SEC);
+        log_info("%u messages to unknown endpoints in the last %d seconds",
+                 _errors_aggregate.msg_to_unknown,
+                 LOG_AGGREGATE_INTERVAL_SEC);
         _errors_aggregate.msg_to_unknown = 0;
     }
 
@@ -409,7 +690,7 @@ bool Mainloop::add_endpoints(const Configuration &config)
         }
 
         for (auto other : g_endpoints) { // find other endpoints in group
-            if (other != e && e->get_group_name() == e->get_group_name()) {
+            if (other != e && other->get_group_name() == e->get_group_name()) {
                 e->link_group_member(other);
             }
         }
@@ -418,6 +699,12 @@ bool Mainloop::add_endpoints(const Configuration &config)
     // Create TCP server
     if (config.tcp_port != 0u) {
         g_tcp_fd = tcp_open(config.tcp_port);
+    }
+
+    // Create command server endpoint
+    if (!config.command_pipe_path.empty()) {
+        command_pipe_path = config.command_pipe_path;
+        g_commands_fd = open_command_pipe(command_pipe_path);
     }
 
     // Create Log endpoint
@@ -501,6 +788,100 @@ int Mainloop::tcp_open(unsigned long tcp_port)
     log_info("Opened TCP Server [%d] [::]:%lu", fd, tcp_port);
 
     return fd;
+}
+
+int Mainloop::open_command_pipe(const std::string &address)
+{
+    mkfifo(address.c_str(), 0600);
+
+    int fd = ::open(address.c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) {
+        log_error("Failed to open Command Server: %s", address.c_str());
+    } else {
+        add_fd(fd, &g_commands_fd, EPOLLIN);
+        log_info("Opened Command Server [%d] at %s", fd, address.c_str());
+    }
+
+    return fd;
+}
+
+void Mainloop::clean_command_pipe()
+{
+    // clean command pipe after use
+    if (g_commands_fd != -1) {
+        ::close(g_commands_fd);
+        g_commands_fd = -1;
+    }
+    ::remove(command_pipe_path.c_str());
+}
+
+void Mainloop::schedule_resend()
+{
+    if (!_resend_scheduled) {
+        _resend_timer
+            = add_timeout(RESEND_RETRY_MS,
+                          std::bind(&Mainloop::_resend_timeout, this, std::placeholders::_1),
+                          this);
+        if (_resend_timer == nullptr) {
+            return;
+        }
+        _resend_scheduled = true;
+    }
+
+    // The message just cached may be due sooner than whatever the timer is waiting for
+    _reschedule_resend();
+}
+
+bool Mainloop::_reschedule_resend()
+{
+    // Re-arm the resend timer for the earliest cached deadline across all endpoints.
+    auto earliest = std::chrono::steady_clock::time_point::max();
+
+    for (const auto &e : g_endpoints) {
+        if (e->has_cached_msgs()) {
+            earliest = std::min(earliest, e->next_resend_deadline());
+        }
+    }
+
+    if (earliest == std::chrono::steady_clock::time_point::max()) {
+        // nothing cached anywhere
+        return false;
+    }
+
+    uint32_t delay_ms;
+    const auto now = std::chrono::steady_clock::now();
+
+    if (earliest <= now) {
+        // The message is overdue, but the endpoint cannot accept it yet. Keep retrying at a fixed cadence.
+        delay_ms = RESEND_RETRY_MS;
+    } else {
+        // Round up, truncating can wake us before the message is due.
+        const auto nsec
+            = std::chrono::duration_cast<std::chrono::nanoseconds>(earliest - now).count();
+        const uint64_t msec = ((uint64_t)nsec + NSEC_PER_MSEC - 1) / NSEC_PER_MSEC;
+        delay_ms = (uint32_t)std::min<uint64_t>(std::max<uint64_t>(msec, 1), UINT32_MAX);
+    }
+    mod_timeout(_resend_timer, delay_ms);
+
+    return true;
+}
+
+bool Mainloop::_resend_timeout(void *data)
+{
+    (void)data;
+
+    for (const auto &e : g_endpoints) {
+        e->resend_cached_msgs();
+    }
+
+    if (!_reschedule_resend()) {
+        // Nothing left to resend, _del_timeouts will clean up the timer
+        _resend_scheduled = false;
+        _resend_timer = nullptr;
+        return false;
+    }
+
+    return true;
 }
 
 Timeout *Mainloop::add_timeout(uint32_t timeout_msec, std::function<bool(void *)> cb,

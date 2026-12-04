@@ -38,6 +38,7 @@ struct Configuration {
     Log::Level debug_log_level{Log::Level::INFO}; ///< conf "DebugLogLevel" or CLI "debug-log-level"
     Log::Backend log_backend{Log::Backend::STDERR}; ///< CLI "syslog"
     unsigned long dedup_period_ms;                  ///< conf "DeduplicationPeriod"
+    std::string command_pipe_path{""};
 
     LogOptions log_config; ///< logging is in General config section, but internally an endpoint
     std::vector<UartEndpointConfig> uart_configs;
@@ -60,6 +61,7 @@ public:
     int loop();
     void route_msg(struct buffer *buf);
     void handle_tcp_connection();
+    void handle_command_pipe();
     int write_msg(const std::shared_ptr<Endpoint> &e, const struct buffer *buf) const;
     void process_tcp_hangups();
     Timeout *add_timeout(uint32_t timeout_msec, std::function<bool(void *)> cb, const void *data);
@@ -109,12 +111,18 @@ public:
 
 private:
     static const unsigned int LOG_AGGREGATE_INTERVAL_SEC = 5;
+    static const unsigned int RESEND_RETRY_MS = 10; // retry cadence while a write is refused
 
     std::vector<std::shared_ptr<Endpoint>> g_endpoints{};
-    int g_tcp_fd = -1; ///< for TCP server
+    int g_tcp_fd = -1;      ///< for TCP server
+    int g_commands_fd = -1; ///< for the named pipe commands endpoint
+    std::string command_pipe_path = "";
     std::shared_ptr<LogEndpoint> _log_endpoint{nullptr};
 
     Timeout *_timeouts = nullptr;
+
+    bool _resend_scheduled = false;
+    Timeout *_resend_timer = nullptr;
 
     Dedup _msg_dedup{0}; // disabled by default
 
@@ -125,9 +133,14 @@ private:
     int _retcode;
 
     int tcp_open(unsigned long tcp_port);
+    int open_command_pipe(const std::string &address);
+    void clean_command_pipe();
     void _del_timeouts();
     bool _retry_timeout_cb(void *data);
     bool _log_aggregate_timeout(void *data);
+    void schedule_resend();
+    bool _reschedule_resend();
+    bool _resend_timeout(void *data);
 
     Mainloop() = default;
     Mainloop(const Mainloop &) = delete;
@@ -135,4 +148,7 @@ private:
 
     static Mainloop _instance;
     static bool _initialized;
+
+    template <typename T>
+    static void parse_into_vector(const std::string &command, std::vector<T> &vector);
 };

@@ -42,6 +42,12 @@
 # Default: 0 (de-duplication disabled)
 #DeDuplicationPeriod = 0
 
+# Command pipe path. A named pipe will be created at the provided path. It 
+# is possible to send create and delete commands over such channel to dynamically
+# manage UDP endpoints.
+# Default: "" (command disabled)
+#CommandPipePath = /tmp/mavlink_router_pipe
+
 ## TCP Server Endpoints
 
 # Listen for TCP connections on this port. Set to 0 to disable.
@@ -194,6 +200,38 @@
 # Set the same name (arbitrary string) on multiple endpoints to group them.
 # Default: Empty (no group)
 #Group = 
+
+# Maximum message coalescence size (in Bytes). If set, also `CoalesceMs`
+# needs to be set for the coalescing mechanism to work properly.
+# Default: Empty (no message coalescence)
+# CoalesceBytes = 
+
+# Maximum duration (in milliseconds) of message gathering for coalescing
+# purposes, If set, also `CoalesceBytes` needs to be set for the
+# coalescing mechanism to work properly.
+# Default: Empty (no message coalescence)
+# CoalesceMs =
+
+# High priority MAVLink message IDs for which not to apply the 
+# coalescing mechanism (forward them as soon as received).
+# Format: Comma separated list of integers
+# Default: Empty (no high priority messages)
+# CoalesceNoDelay = 
+
+# List of messages to be throttled to a specified rate (in Hz).
+# Format: Semicolon-separated list of pairs, where each pair consists
+# of an integer and a float, separated by a comma: <msg_id>,<target_rate>
+# Default: Empty (no message throttling)
+#MsgThrottling =
+
+# List of throttled messages which must be queued and re-sent later instead of
+# being dropped by the throttling mechanism. Only has an effect for message IDs
+# which are also listed in `MsgThrottling`.
+# Intended for messages which cannot be lost and arrive in finite bursts, like
+# parameters or MAVFTP. Do NOT use it for telemetry: see the readme for why.
+# Format: Comma separated list of integers
+# Default: Empty (throttled messages are dropped)
+#ThrottleCache =
 
 ## Example
 [UartEndpoint alpha]
