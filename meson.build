@@ -24,7 +24,8 @@ cc = meson.get_compiler('c')
 
 # Mandatory dependencies
 dep_math = cxx.find_library('m')
-dep_rt = cxx.find_library('rt')
+# librt is needed where the C library itself lacks the aio_* calls
+dep_rt = cxx.find_library('rt', required: not cxx.has_function('aio_fsync', prefix: '#include <aio.h>'))
 dep_thread = dependency('threads')
 
 # Optional dependencies
@@ -117,6 +118,12 @@ conf.set10('HAVE_DECL_AIO_INIT', has_aio_init_symbols)
 config_h = configure_file(output : 'config.h', configuration : conf)
 add_project_arguments('-include', 'config.h', language : 'cpp')
 add_project_arguments('-include', 'config.h', language : 'c')
+
+# Link libsocket where the socket calls are not in the C library itself
+if not cxx.has_function('socket', prefix: '#include <sys/socket.h>')
+        dep_socket = cxx.find_library('socket')
+        add_project_link_arguments('-lsocket', language : ['c', 'cpp'])
+endif
 
 # Git version tag
 vcs_tagger = [project_source_root + '/tools/meson-vcs-tag.sh',
