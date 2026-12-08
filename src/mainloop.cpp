@@ -62,6 +62,9 @@ Mainloop &Mainloop::init()
     assert(_initialized == false);
 
     _initialized = true;
+    // a new loop starts with no exit requested, also after an earlier loop in
+    // the same process (as in the tests)
+    should_exit.store(false, std::memory_order_relaxed);
 
     return _instance;
 }
