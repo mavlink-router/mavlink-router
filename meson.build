@@ -125,6 +125,21 @@ if not cxx.has_function('socket', prefix: '#include <sys/socket.h>')
         add_project_link_arguments('-lsocket', language : ['c', 'cpp'])
 endif
 
+# Platform layer. Where src/platform/<system>/ exists, its headers come
+# before the system's (-I) and its missing.h, if any, is included in every
+# file after config.h. They provide what the Linux code paths use and the
+# system lacks, so that the common code has no per-system #ifdef.
+# See src/platform/README.md.
+fs = import('fs')
+platform_dir = 'src' / 'platform' / host_machine.system()
+if fs.is_dir(platform_dir)
+        add_project_arguments('-I' + (project_source_root / platform_dir), language : ['c', 'cpp'])
+        if fs.is_file(platform_dir / 'missing.h')
+                add_project_arguments('-include', project_source_root / platform_dir / 'missing.h',
+                                      language : ['c', 'cpp'])
+        endif
+endif
+
 # Git version tag
 vcs_tagger = [project_source_root + '/tools/meson-vcs-tag.sh',
               project_source_root]
