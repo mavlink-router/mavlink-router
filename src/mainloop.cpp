@@ -482,6 +482,10 @@ int Mainloop::tcp_open(unsigned long tcp_port)
 
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &val, sizeof(val));
 
+    /* take IPv4 clients on this IPv6 socket as well, whatever the system default */
+    int v6only = 0;
+    setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+
     sockaddr.sin6_family = AF_INET6;
     sockaddr.sin6_port = htons(tcp_port);
     sockaddr.sin6_addr = in6addr_any;
