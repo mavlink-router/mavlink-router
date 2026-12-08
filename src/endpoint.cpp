@@ -823,7 +823,7 @@ int UartEndpoint::set_speed(speed_t baudrate)
 
     log_info("UART [%d]%s: speed = %u", fd, _name.c_str(), baudrate);
 
-    if (ioctl(fd, TCFLSH, TCIOFLUSH) == -1) {
+    if (flush_uart(fd) == -1) {
         log_error("UART [%d]%s: Could not flush terminal (%m)", fd, _name.c_str());
         return -1;
     }
@@ -936,7 +936,7 @@ bool UartEndpoint::open(const char *path)
     }
 
 set_latency_failed:
-    if (ioctl(fd, TCFLSH, TCIOFLUSH) == -1) {
+    if (flush_uart(fd) == -1) {
         log_error("Could not flush terminal on %s (%m)", path);
         goto fail;
     }

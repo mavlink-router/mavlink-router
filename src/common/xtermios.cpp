@@ -72,3 +72,8 @@ int reset_uart(int fd)
 
     return 0;
 }
+
+int flush_uart(int fd)
+{
+    return tcflush(fd, TCIOFLUSH);
+}
