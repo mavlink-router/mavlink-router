@@ -15,6 +15,7 @@ exe_mavlink_router = executable('mavlink-routerd',
          'ulog.cpp',
          'tlog.cpp',
          version_h,
+         platform_sources,
         ],
         include_directories: [src_inc, mavlink_inc],
         dependencies: [
@@ -41,6 +42,7 @@ if dep_gtest.found()
             'ulog.cpp',
             'tlog.cpp',
             version_h,
+            platform_sources,
           ],
           include_directories: [src_inc, mavlink_inc],
           dependencies : [
@@ -66,6 +68,7 @@ if dep_gtest.found()
             'ulog.cpp',
             'tlog.cpp',
             version_h,
+            platform_sources,
           ],
           include_directories: [src_inc, mavlink_inc],
           dependencies : [

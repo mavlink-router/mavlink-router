@@ -140,6 +140,19 @@ if fs.is_dir(platform_dir)
         endif
 endif
 
+# epoll and timerfd: the system's, or src/platform/poll, which provides them
+# on poll() (see src/platform/README.md)
+epoll_impl = get_option('epoll')
+if epoll_impl == 'auto'
+        epoll_impl = cxx.has_header('sys/epoll.h') and cxx.has_header('sys/timerfd.h') ? 'system' : 'poll'
+endif
+platform_sources = []
+if epoll_impl == 'poll'
+        add_project_arguments('-I' + (project_source_root / 'src' / 'platform' / 'poll'), language : ['c', 'cpp'])
+        platform_sources += files('src' / 'platform' / 'poll' / 'epoll_timerfd.cpp')
+endif
+message('epoll and timerfd: ' + epoll_impl)
+
 # Git version tag
 vcs_tagger = [project_source_root + '/tools/meson-vcs-tag.sh',
               project_source_root]

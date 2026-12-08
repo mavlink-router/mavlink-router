@@ -26,3 +26,32 @@ For QNX SDP 8.0 (`host_machine.system()` is `qnx`):
 | `endian.h` | `htobe64()` in `src/tlog.cpp` | includes `net/netbyte.h` |
 
 QNX builds also use the poll() implementation of epoll and timerfd below.
+
+## poll
+
+epoll and timerfd on `poll()`, for systems without `sys/epoll.h` and
+`sys/timerfd.h`. Meson uses it when `-Depoll=poll`, or with the default
+`-Depoll=auto` when those headers are missing; on Linux `-Depoll=poll`
+builds and tests it too. Its functions are renamed (`mavlink_router_epoll_wait`
+and so on), so they never clash with a C library's own.
+
+- `epoll_create1()` returns an open `/dev/null` (so that `close()` works);
+  the interest list is kept in the process. `epoll_wait()` runs `poll()` on
+  it, reports at most `maxevents` descriptors, and starts the next time after
+  the last one reported. Level-triggered only: `EPOLLET`, `EPOLLONESHOT` and
+  `EPOLLEXCLUSIVE` are refused with `EINVAL`.
+- A descriptor closed without `EPOLL_CTL_DEL` leaves the list at the next
+  `epoll_wait()`, and `EPOLL_CTL_ADD` of a number still in the list replaces
+  the entry, because epoll forgets a descriptor when it is closed.
+- A hang-up is reported as `EPOLLHUP`, and also as `EPOLLIN` to a reader,
+  whose `read()` then returns end of file.
+- `timerfd_create()` returns one end of a socket pair. `epoll_wait()` writes
+  8 bytes (the value 1) into it when the timer is due and the previous ones
+  have been read, never waits past the earliest due timer in its list, and
+  reports due timers first, in the order they were due. So a timer only
+  becomes readable while some thread waits in `epoll_wait()`, and `read()`
+  returns 1, not the number of expirations; `src/mainloop.cpp` uses timers
+  exactly this way. `timerfd_settime()` takes relative or absolute times,
+  periods, 0 to disarm, and discards expirations not yet read.
+- `epoll_ctl()` from another thread during an `epoll_wait()` takes effect at
+  the next `epoll_wait()`.
