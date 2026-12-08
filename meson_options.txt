@@ -1,4 +1,4 @@
 option('systemdsystemunitdir',
-       description: 'systemd unit directory',
+       description: 'systemd unit directory (auto: from systemd when building for Linux, none otherwise; empty: none)',
        type: 'string',
        value: 'auto')

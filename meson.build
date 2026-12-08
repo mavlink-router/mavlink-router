@@ -30,8 +30,10 @@ dep_thread = dependency('threads')
 # Optional dependencies
 systemd_system_unit_dir = get_option('systemdsystemunitdir')
 if systemd_system_unit_dir == 'auto'
-		dep_systemd = dependency('systemd')
-		systemd_system_unit_dir = dep_systemd.get_variable(pkgconfig: 'systemdsystemunitdir')
+		# systemd is looked for only when building for Linux; elsewhere 'auto'
+		# means no unit file (an empty install_dir installs nothing)
+		dep_systemd = host_machine.system() == 'linux' ? dependency('systemd') : dependency('', required: false)
+		systemd_system_unit_dir = dep_systemd.found() ? dep_systemd.get_variable(pkgconfig: 'systemdsystemunitdir') : ''
 endif
 
 dep_gtest = dependency('gtest', main : true, required : false, include_type : 'system')
