@@ -24,13 +24,6 @@
 int reset_uart(int fd)
 {
     struct termios tc = {};
-    /* See termios(3) */
-    const cc_t default_cc[]
-        = {03, 034, 0177, 025, 04, 0, 0, 0, 021, 023, 032, 0, 022, 017, 027, 026,
-           0,  0,   0,    0,   0,  0, 0, 0, 0,   0,   0,   0, 0,   0,   0,   0};
-
-    static_assert(sizeof(default_cc) == sizeof(tc.c_cc),
-                  "Unknown termios struct with different size");
 
     if (tcgetattr(fd, &tc) < 0) {
         return -1;
@@ -48,8 +41,24 @@ int reset_uart(int fd)
     tc.c_lflag |= ISIG | ICANON | IEXTEN | ECHO | ECHOE | ECHOK | ECHOCTL | ECHOKE;
     tc.c_lflag &= ~(ECHONL | NOFLSH | XCASE | TOSTOP | ECHOPRT);
 
-    /* special characters to their default values */
-    memcpy(tc.c_cc, default_cc, sizeof(default_cc));
+    /*
+     * special characters to their default values (see termios(3)), set by
+     * name so that the size and order of c_cc don't matter; the others
+     * (VTIME, VMIN, VEOL, VEOL2, ...) are 0
+     */
+    memset(tc.c_cc, 0, sizeof(tc.c_cc));
+    tc.c_cc[VINTR] = 03;
+    tc.c_cc[VQUIT] = 034;
+    tc.c_cc[VERASE] = 0177;
+    tc.c_cc[VKILL] = 025;
+    tc.c_cc[VEOF] = 04;
+    tc.c_cc[VSTART] = 021;
+    tc.c_cc[VSTOP] = 023;
+    tc.c_cc[VSUSP] = 032;
+    tc.c_cc[VREPRINT] = 022;
+    tc.c_cc[VDISCARD] = 017;
+    tc.c_cc[VWERASE] = 027;
+    tc.c_cc[VLNEXT] = 026;
 
     if (tcsetattr(fd, TCSANOW, &tc) < 0) {
         return -1;
