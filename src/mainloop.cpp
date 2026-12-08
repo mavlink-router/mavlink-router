@@ -18,8 +18,10 @@
 #include "mainloop.h"
 
 #include <assert.h>
+#include <netinet/in.h>
 #include <signal.h>
 #include <sys/epoll.h>
+#include <sys/socket.h>
 #include <sys/timerfd.h>
 #include <unistd.h>
 
