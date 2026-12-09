@@ -24,14 +24,17 @@ cc = meson.get_compiler('c')
 
 # Mandatory dependencies
 dep_math = cxx.find_library('m')
-dep_rt = cxx.find_library('rt')
+# librt is needed where the C library itself lacks the aio_* calls
+dep_rt = cxx.find_library('rt', required: not cxx.has_function('aio_fsync', prefix: '#include <aio.h>'))
 dep_thread = dependency('threads')
 
 # Optional dependencies
 systemd_system_unit_dir = get_option('systemdsystemunitdir')
 if systemd_system_unit_dir == 'auto'
-		dep_systemd = dependency('systemd')
-		systemd_system_unit_dir = dep_systemd.get_variable(pkgconfig: 'systemdsystemunitdir')
+		# systemd is looked for only when building for Linux; elsewhere 'auto'
+		# means no unit file (an empty install_dir installs nothing)
+		dep_systemd = host_machine.system() == 'linux' ? dependency('systemd') : dependency('', required: false)
+		systemd_system_unit_dir = dep_systemd.found() ? dep_systemd.get_variable(pkgconfig: 'systemdsystemunitdir') : ''
 endif
 
 dep_gtest = dependency('gtest', main : true, required : false, include_type : 'system')
@@ -115,6 +118,40 @@ conf.set10('HAVE_DECL_AIO_INIT', has_aio_init_symbols)
 config_h = configure_file(output : 'config.h', configuration : conf)
 add_project_arguments('-include', 'config.h', language : 'cpp')
 add_project_arguments('-include', 'config.h', language : 'c')
+
+# Link libsocket where the socket calls are not in the C library itself
+if not cxx.has_function('socket', prefix: '#include <sys/socket.h>')
+        dep_socket = cxx.find_library('socket')
+        add_project_link_arguments('-lsocket', language : ['c', 'cpp'])
+endif
+
+# Platform layer. Where src/platform/<system>/ exists, its headers come
+# before the system's (-I) and its missing.h, if any, is included in every
+# file after config.h. They provide what the Linux code paths use and the
+# system lacks, so that the common code has no per-system #ifdef.
+# See src/platform/README.md.
+fs = import('fs')
+platform_dir = 'src' / 'platform' / host_machine.system()
+if fs.is_dir(platform_dir)
+        add_project_arguments('-I' + (project_source_root / platform_dir), language : ['c', 'cpp'])
+        if fs.is_file(platform_dir / 'missing.h')
+                add_project_arguments('-include', project_source_root / platform_dir / 'missing.h',
+                                      language : ['c', 'cpp'])
+        endif
+endif
+
+# epoll and timerfd: the system's, or src/platform/poll, which provides them
+# on poll() (see src/platform/README.md)
+epoll_impl = get_option('epoll')
+if epoll_impl == 'auto'
+        epoll_impl = cxx.has_header('sys/epoll.h') and cxx.has_header('sys/timerfd.h') ? 'system' : 'poll'
+endif
+platform_sources = []
+if epoll_impl == 'poll'
+        add_project_arguments('-I' + (project_source_root / 'src' / 'platform' / 'poll'), language : ['c', 'cpp'])
+        platform_sources += files('src' / 'platform' / 'poll' / 'epoll_timerfd.cpp')
+endif
+message('epoll and timerfd: ' + epoll_impl)
 
 # Git version tag
 vcs_tagger = [project_source_root + '/tools/meson-vcs-tag.sh',

@@ -823,7 +823,7 @@ int UartEndpoint::set_speed(speed_t baudrate)
 
     log_info("UART [%d]%s: speed = %u", fd, _name.c_str(), baudrate);
 
-    if (ioctl(fd, TCFLSH, TCIOFLUSH) == -1) {
+    if (flush_uart(fd) == -1) {
         log_error("UART [%d]%s: Could not flush terminal (%m)", fd, _name.c_str());
         return -1;
     }
@@ -859,6 +859,40 @@ int UartEndpoint::set_flow_control(bool enabled)
     log_info("UART [%d]%s: flowcontrol = %s", fd, _name.c_str(), enabled ? "enabled" : "disabled");
 
     return 0;
+}
+
+/*
+ * Asks the serial driver for low latency, where the build has the
+ * TIOCGSERIAL request; elsewhere it does nothing.
+ */
+static void set_low_latency(int fd, const char *path)
+{
+#ifdef TIOCGSERIAL
+    // For Linux, set high speed polling at the chip
+    // level. Since this routine relies on a USB latency
+    // change at the chip level it may fail on certain
+    // chip sets if their driver does not support this
+    // configuration request
+    struct serial_struct serial_ctl;
+
+    int result = ioctl(fd, TIOCGSERIAL, &serial_ctl);
+    if (result < 0) {
+        log_warning("Error while trying to read serial port configuration on %s: %m", path);
+        return;
+    }
+
+    serial_ctl.flags |= ASYNC_LOW_LATENCY;
+
+    result = ioctl(fd, TIOCSSERIAL, &serial_ctl);
+    if (result < 0) {
+        if (errno != ENODEV && errno != ENOTTY) {
+            log_warning("Error while trying to write serial port latency on %s: %m", path);
+        }
+    }
+#else
+    (void)fd;
+    (void)path;
+#endif
 }
 
 bool UartEndpoint::open(const char *path)
@@ -910,33 +944,9 @@ bool UartEndpoint::open(const char *path)
         goto fail;
     }
 
-    // For Linux, set high speed polling at the chip
-    // level. Since this routine relies on a USB latency
-    // change at the chip level it may fail on certain
-    // chip sets if their driver does not support this
-    // configuration request
+    set_low_latency(fd, path);
 
-    {
-        struct serial_struct serial_ctl;
-
-        int result = ioctl(fd, TIOCGSERIAL, &serial_ctl);
-        if (result < 0) {
-            log_warning("Error while trying to read serial port configuration on %s: %m", path);
-            goto set_latency_failed;
-        }
-
-        serial_ctl.flags |= ASYNC_LOW_LATENCY;
-
-        result = ioctl(fd, TIOCSSERIAL, &serial_ctl);
-        if (result < 0) {
-            if (errno != ENODEV && errno != ENOTTY) {
-                log_warning("Error while trying to write serial port latency on %s: %m", path);
-            }
-        }
-    }
-
-set_latency_failed:
-    if (ioctl(fd, TCFLSH, TCIOFLUSH) == -1) {
+    if (flush_uart(fd) == -1) {
         log_error("Could not flush terminal on %s (%m)", path);
         goto fail;
     }

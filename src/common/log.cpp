@@ -18,6 +18,7 @@
 #include "log.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <limits.h>
 #include <stdio.h>
 #include <string.h>
@@ -138,11 +139,60 @@ void Log::logv_to_fd(int fd, Log::Level level, const char *format, va_list ap)
     (void)writev(fd, iovec, n);
 }
 
+/*
+ * Copies format into buf with each %m replaced by the text of err (and any %
+ * in that text doubled), so that %m works whatever the C library's printf
+ * does with it. Returns format itself when it has no %m or the result does
+ * not fit in buf.
+ */
+static const char *expand_percent_m(const char *format, int err, char *buf, size_t size)
+{
+    if (strstr(format, "%m") == nullptr) {
+        return format;
+    }
+
+    const char *text = strerror(err);
+    size_t n = 0;
+
+    for (const char *p = format; *p != '\0'; p++) {
+        if (p[0] == '%' && p[1] == '%') {
+            if (n + 2 >= size) {
+                return format;
+            }
+            buf[n++] = *p++;
+            buf[n++] = *p;
+        } else if (p[0] == '%' && p[1] == 'm') {
+            for (const char *t = text; *t != '\0'; t++) {
+                if (n + 2 >= size) {
+                    return format;
+                }
+                if (*t == '%') {
+                    buf[n++] = '%';
+                }
+                buf[n++] = *t;
+            }
+            p++;
+        } else {
+            if (n + 1 >= size) {
+                return format;
+            }
+            buf[n++] = *p;
+        }
+    }
+    buf[n] = '\0';
+
+    return buf;
+}
+
 void Log::logv(Level level, const char *format, va_list ap)
 {
+    char expanded[LINE_MAX];
+
     if (_max_level < level) {
         return;
     }
+
+    format = expand_percent_m(format, errno, expanded, sizeof(expanded));
 
     switch (_backend) {
     case Backend::STDERR:

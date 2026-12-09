@@ -18,8 +18,10 @@
 #include "mainloop.h"
 
 #include <assert.h>
+#include <netinet/in.h>
 #include <signal.h>
 #include <sys/epoll.h>
+#include <sys/socket.h>
 #include <sys/timerfd.h>
 #include <unistd.h>
 
@@ -60,6 +62,9 @@ Mainloop &Mainloop::init()
     assert(_initialized == false);
 
     _initialized = true;
+    // a new loop starts with no exit requested, also after an earlier loop in
+    // the same process (as in the tests)
+    should_exit.store(false, std::memory_order_relaxed);
 
     return _instance;
 }
@@ -479,6 +484,10 @@ int Mainloop::tcp_open(unsigned long tcp_port)
     }
 
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &val, sizeof(val));
+
+    /* take IPv4 clients on this IPv6 socket as well, whatever the system default */
+    int v6only = 0;
+    setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
 
     sockaddr.sin6_family = AF_INET6;
     sockaddr.sin6_port = htons(tcp_port);

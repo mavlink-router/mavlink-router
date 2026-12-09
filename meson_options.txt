@@ -1,4 +1,10 @@
 option('systemdsystemunitdir',
-       description: 'systemd unit directory',
+       description: 'systemd unit directory (auto: from systemd when building for Linux, none otherwise; empty: none)',
        type: 'string',
+       value: 'auto')
+
+option('epoll',
+       description: 'epoll and timerfd: from the system, or the poll() implementation in src/platform/poll (auto: from the system where it has sys/epoll.h and sys/timerfd.h)',
+       type: 'combo',
+       choices: ['auto', 'system', 'poll'],
        value: 'auto')

@@ -15,6 +15,7 @@ exe_mavlink_router = executable('mavlink-routerd',
          'ulog.cpp',
          'tlog.cpp',
          version_h,
+         platform_sources,
         ],
         include_directories: [src_inc, mavlink_inc],
         dependencies: [
@@ -41,6 +42,7 @@ if dep_gtest.found()
             'ulog.cpp',
             'tlog.cpp',
             version_h,
+            platform_sources,
           ],
           include_directories: [src_inc, mavlink_inc],
           dependencies : [
@@ -51,6 +53,33 @@ if dep_gtest.found()
           install: false,
   )
   test('mainloop', exe_mainloop_test)
+
+  exe_eventloop_test = executable('eventloop_test',
+          [
+            'autolog.cpp',
+            'binlog.cpp',
+            'dedup.cpp',
+            'endpoint.cpp',
+            'eventloop_test.cpp',
+            'logendpoint.cpp',
+            'mainloop.cpp',
+            'pollable.cpp',
+            'timeout.cpp',
+            'ulog.cpp',
+            'tlog.cpp',
+            version_h,
+            platform_sources,
+          ],
+          include_directories: [src_inc, mavlink_inc],
+          dependencies : [
+            dep_gtest,
+            dep_rt,
+            dep_thread,
+          ],
+          link_with: libcommon_private,
+          install: false,
+  )
+  test('eventloop', exe_eventloop_test)
 
   exe_endpoints_test = executable('endpoints_test',
           [
@@ -66,6 +95,7 @@ if dep_gtest.found()
             'ulog.cpp',
             'tlog.cpp',
             version_h,
+            platform_sources,
           ],
           include_directories: [src_inc, mavlink_inc],
           dependencies : [

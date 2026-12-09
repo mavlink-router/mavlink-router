@@ -22,3 +22,6 @@
  * same time
  */
 int reset_uart(int fd);
+
+/* discard data received and not read, and data written and not sent */
+int flush_uart(int fd);
