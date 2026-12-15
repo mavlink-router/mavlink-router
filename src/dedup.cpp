@@ -18,6 +18,7 @@
 
 #include <chrono>
 #include <queue>
+#include <cstdint>
 #include <string>
 #include <unordered_set>
 
