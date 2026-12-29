@@ -176,6 +176,12 @@ int ULog::write_msg(const struct buffer *buffer)
     }
         /* fall through */
     case MAVLINK_MSG_ID_LOGGING_DATA: {
+        /* Packets can still arrive after logging stops. Acknowledge them above
+         * if requested, but don't write to a closed log. */
+        if (_file == -1) {
+            return buffer->len;
+        }
+
         if (trimmed_zeros) {
             mavlink_logging_data_t ulog_data;
             memcpy(&ulog_data, buffer->curr.payload, payload_len);
