@@ -355,5 +355,30 @@ Where `50` is the receiver system id. Then, to route between those:
 
     $ mavlink-routerd -e 127.0.0.1:4000 0.0.0.0:3000
 
-Note that it's possible to setup multiple senders and receivers to see
-mavlink-router in action.
+### Routing replies to two UDP senders
+
+A UDP server endpoint sends replies to the address and port it last heard
+from. If two senders share that endpoint, a reply can reach the wrong
+sender even when their MAVLink system IDs differ.
+
+To give each sender its own return path, stop the router and save this
+configuration as `two-senders.conf`:
+
+    [UdpEndpoint sender1]
+    Mode = Server
+    Address = 127.0.0.1
+    Port = 3000
+
+    [UdpEndpoint sender2]
+    Mode = Server
+    Address = 127.0.0.1
+    Port = 3001
+
+Leave the first sender and the receiver running. Restart the router and
+start the second sender in a separate terminal:
+
+    $ mavlink-routerd -c two-senders.conf -t 0 -e 127.0.0.1:4000
+    $ python3 examples/sender.py 127.0.0.1:3001 101 0
+
+Look for `Message from 50` in each sender's output. The replies should
+have `target_system` set to `100` on the first sender and `101` on the second.
