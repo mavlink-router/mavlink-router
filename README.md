@@ -306,10 +306,11 @@ All options from flightstack logging apply also here.
 Pull-requests are accepted on GitHub. Some guidelines to help:
 
 1) When making changes, please follow the coding style defined by the file
-   .clang-format in this repository. Coding style changes can be done automatically
-   by running `ninja -C build clang-format`. Note however that there shouldn't be
-   a commit on top of your changes fixing the coding style: every **commit**
-   should be correct by itself.
+   `.clang-format` in this repository. Install `clang-format` (CI uses version 13)
+   before running `meson setup` so Meson creates the formatting target. If you
+   installed it after configuring the build, run `meson setup --reconfigure build`.
+   Run `ninja -C build clang-format` to apply the style. Every **commit** should
+   follow the style without a separate formatting commit.
 
 2) Every commit should only do one thing. That is, if your work requires some
    cleaning up of code or additional fix, do that as a separate commit and not
